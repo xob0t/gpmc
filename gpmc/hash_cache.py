@@ -62,7 +62,11 @@ class HashCache:
             return None
         with self._lock:
             entry = self._entries.get(key)
-        if not isinstance(entry, dict) or entry.get("size") != stat.st_size or entry.get("mtime") != stat.st_mtime_ns:
+            if entry is not None and not isinstance(entry, dict):
+                del self._entries[key]
+                self._dirty = True
+                return None
+        if entry is None or entry.get("size") != stat.st_size or entry.get("mtime") != stat.st_mtime_ns:
             return None
         try:
             digest = base64.b64decode(entry["sha1"], validate=True)

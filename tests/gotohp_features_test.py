@@ -63,7 +63,10 @@ class TestHashCache(unittest.TestCase):
         key = str(self.file.resolve())
         for entry in (5, {"size": 5, "mtime": self.file.stat().st_mtime_ns, "sha1": 7}, {"size": 5, "mtime": self.file.stat().st_mtime_ns, "sha1": "abc"}):
             cache_path.write_text(json.dumps({key: entry}))
-            self.assertIsNone(HashCache(cache_path).get(self.file))
+            cache = HashCache(cache_path)
+            self.assertIsNone(cache.get(self.file))
+            cache.save()
+            self.assertNotIn(key, json.loads(cache_path.read_text()))
 
     def test_corrupt_cache_file_is_ignored(self):
         cache_path = self.test_dir / "cache.json"
