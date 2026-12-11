@@ -16,8 +16,14 @@ Google Photos Mobile Client based on the reverse-engineered mobile API. “Mobil
 - Optional filename-based duplicate check (`--skip-existing-filenames`) to prevent re-uploading files with modified EXIF metadata if the filename already exists in the destination.
 - Upload individual files or entire directories, with optional recursive scanning.
 - Album creation based on directory structure or custom album name.
-- Real-time progress tracking.
+- Real-time progress tracking, with a summary (files, size, average speed) after each run.
 - Configurable threads for faster uploads (default: 1).
+- Hash cache: files that did not change since they were last hashed are not hashed again (`--no-hash-cache` to turn off).
+- Dry run (`--dry-run`): see which files are already in Google Photos and which would be uploaded, without uploading anything.
+- Resume (`--resume`): an interrupted run, or one with failed files, continues where it stopped with its original options, album step included.
+- Network loss: uploads wait for the connection to come back and retry the file instead of failing it (`--network-wait`).
+- Speed limit (`--limit-rate 2M`) shared by all upload threads.
+- All-time upload totals per account (`--stats`).
 
 ### If you'd prefer a GUI client, use [https://github.com/xob0t/gotohp](https://github.com/xob0t/gotohp)
 
@@ -52,6 +58,19 @@ print(output)
 
 ```
 
+```python
+report = client.dry_run(target=path, recursive=True)   # nothing is uploaded
+print(report["upload_count"], report["upload_bytes"])
+
+client.upload(target=path, limit_rate="2M", network_wait=600)
+print(client.last_run_stats.as_dict())                  # counts, bytes, average speed of the run
+
+if client.pending_upload():                              # the last run was interrupted or had failures
+    client.resume_upload(show_progress=True)
+
+print(client.upload_stats())                             # all-time totals
+```
+
 ### CLI
 
 ```bash
@@ -70,15 +89,28 @@ Each event has a stable discriminator and version, for example:
 {"version":1,"type":"progress","operation":"upload","phase":"uploading","path":"/path/to/media_file.jpg","filename":"media_file.jpg","bytes_completed":1048576,"bytes_total":8388608}
 ```
 
+More examples:
+
+```bash
+gpmc /path/to/photos --recursive --dry-run          # what is already uploaded, what would be uploaded
+gpmc /path/to/photos --recursive --dry-run --json   # the same report as JSON
+gpmc /path/to/photos --recursive --limit-rate 2M    # cap the total upload speed at 2 MiB/s
+gpmc --resume --progress                            # continue the last interrupted or partly failed run
+gpmc --stats                                        # all-time totals for the account
+```
+
+The hash cache is shared by all accounts and kept in `~/.gpmc/sha1.cache.json`. The upload journal (`upload-journal.json`) and the totals (`stats.json`) are kept per account in `~/.gpmc/<email>/`. The journal holds one run: starting a new upload replaces it, and it is removed once a run finishes with no failed files.
+
 ```text
-usage: gpmc [-h] [--auth_data AUTH_DATA] [--album ALBUM | --album-id ALBUM_ID] [--proxy PROXY] [--progress] [--recursive] [--threads THREADS] [--force-upload] [--delete-from-host] [--use-quota] [--saver] [--timeout TIMEOUT]
+usage: gpmc [-h] [--auth_data AUTH_DATA] [--album ALBUM | --album-id ALBUM_ID] [--proxy PROXY] [--progress] [--json-progress] [--recursive] [--threads THREADS] [--force-upload] [--delete-from-host] [--use-quota] [--saver]
+            [--timeout TIMEOUT] [--skip-existing-filenames] [--dry-run] [--resume] [--stats] [--json] [--limit-rate LIMIT_RATE] [--network-wait NETWORK_WAIT] [--no-hash-cache]
             [--log-level {DEBUG,INFO,WARNING,ERROR,CRITICAL}] [--filter FILTER] [--exclude] [--regex] [--ignore-case] [--match-path]
-            path
+            [path]
 
 Google Photos mobile client.
 
 positional arguments:
-  path                  Path to the file or directory to upload.
+  path                  Path to the file or directory to upload. Not needed with --resume or --stats.
 
 options:
   -h, --help            show this help message and exit
@@ -103,6 +135,16 @@ options:
   --skip-existing-filenames
                         Synchronize local media cache and skip uploading files
                         with duplicate filenames.
+  --dry-run             Report which files are already in Google Photos and which would be uploaded. Uploads nothing.
+  --resume              Continue the last upload that was interrupted or had failed files, with its original options.
+  --stats               Show all-time upload totals for the account and exit.
+  --json                With --dry-run or --stats, print the result as JSON.
+  --limit-rate LIMIT_RATE
+                        Cap the total upload speed, e.g. 500K, 2M or 1G (bytes per second, binary units).
+  --network-wait NETWORK_WAIT
+                        When the connection drops, wait up to this many seconds for it to return, then retry the file.
+                        0 fails it at once. Defaults to 1800; --resume reuses the original run's.
+  --no-hash-cache       Hash every file again instead of reusing hashes of files that did not change.
   --log-level {DEBUG,INFO,WARNING,ERROR,CRITICAL}
                         Set the logging level (default: INFO)
 

@@ -31,14 +31,21 @@ from .api import DEFAULT_TIMEOUT, Api
 from .db import Storage
 from .db_update_parser import parse_db_update
 from .exceptions import SyncCycleError
+from .hash_cache import DEFAULT_HASH_CACHE_PATH, HashCache
 from .hash_handler import calculate_sha1_hash, convert_sha1_hash
 from .models import MediaItem
+from .network import is_network_error, wait_for_network
+from .rate_limit import RateLimiter, parse_rate
+from .stats import UploadRunStats, UploadStatsStore, summarize_run
+from .upload_journal import ItemStatus, UploadJournal
 
 # Make Ctrl+C work for cancelling threads
 signal.signal(signal.SIGINT, signal.SIG_DFL)
 
 ALBUM_ITEM_LIMIT = 20000  # Maximum number of items per album
 ALBUM_BATCH_SIZE = 500  # Number of items to add per API call
+DEFAULT_NETWORK_WAIT = 30 * 60  # Seconds to wait for a lost connection before failing a file
+NETWORK_RETRIES = 5  # Times one file is retried after the connection came back
 
 
 LogLevel = Literal["INFO", "DEBUG", "WARNING", "ERROR", "CRITICAL"]
@@ -76,8 +83,9 @@ ProgressCallback = Callable[[UploadProgressEvent], None]
 class _ProgressReader:
     """Proxy a binary file and periodically report bytes consumed by requests."""
 
-    def __init__(self, file: IO[bytes], total: int, callback: Callable[[int, int], None]) -> None:
+    def __init__(self, file: IO[bytes], total: int, callback: Callable[[int, int], None], rate_limiter: "RateLimiter | None" = None) -> None:
         self._file = file
+        self._rate_limiter = rate_limiter
         self._total = total
         self._callback = callback
         self._completed = 0
@@ -85,6 +93,8 @@ class _ProgressReader:
 
     def read(self, size: int = -1) -> bytes:
         data = self._file.read(size)
+        if self._rate_limiter and data:
+            self._rate_limiter.acquire(len(data))
         self._completed += len(data)
         now = time.monotonic()
         if now - self._last_report >= 0.25 or not data or self._completed >= self._total:
@@ -99,7 +109,15 @@ class _ProgressReader:
 class Client:
     """Google Photos Mobile Client based on the reverse-engineered mobile API."""
 
-    def __init__(self, auth_data: str = "", proxy: str = "", language: str = "", timeout: int = DEFAULT_TIMEOUT, log_level: LogLevel = "INFO") -> None:
+    def __init__(
+        self,
+        auth_data: str = "",
+        proxy: str = "",
+        language: str = "",
+        timeout: int = DEFAULT_TIMEOUT,
+        log_level: LogLevel = "INFO",
+        hash_cache: bool | str | Path = True,
+    ) -> None:
         """
         Google Photos Mobile Client based on the reverse-engineered mobile API.
 
@@ -111,6 +129,9 @@ class Client:
             log_level: Logging level to use. Must be one of "INFO", "DEBUG", "WARNING",
                       "ERROR", or "CRITICAL". Defaults to "INFO".
             timeout: Requests timeout, seconds. Defaults to DEFAULT_TIMEOUT.
+            hash_cache: Reuse SHA-1 hashes of files that did not change since they were last hashed.
+                      True keeps the cache in `~/.gpmc/sha1.cache.json`, a path keeps it there,
+                      False turns it off.
 
         Raises:
             ValueError: If no auth_data is provided and GP_AUTH_DATA environment variable is not set.
@@ -128,7 +149,25 @@ class Client:
         self.api = Api(self.auth_data, proxy=proxy, language=self.language, timeout=timeout)
         self.cache_dir = Path.home() / ".gpmc" / email
         self.db_path = self.cache_dir / "storage.db"
+        self.proxy = proxy
+        if hash_cache is True:
+            self.hash_cache: HashCache | None = HashCache(DEFAULT_HASH_CACHE_PATH)
+        elif hash_cache:
+            self.hash_cache = HashCache(hash_cache)
+        else:
+            self.hash_cache = None
+        self.last_run_stats: UploadRunStats | None = None
         self._log_lock = Lock()
+
+    @property
+    def journal_path(self) -> Path:
+        """Upload journal of the last unfinished run, used by `resume_upload()`."""
+        return self.cache_dir / "upload-journal.json"
+
+    @property
+    def stats_path(self) -> Path:
+        """All-time upload totals of this account."""
+        return self.cache_dir / "stats.json"
 
     def _handle_auth_data(self, auth_data: str | None) -> str:
         """
@@ -163,6 +202,25 @@ class Client:
             except Exception as e:
                 self.logger.debug(f"Failed to write to failed/skipped files log: {e}")
 
+    def _resolve_hash(self, file_path: Path, hash_value: bytes | str | None, progress: Progress, file_progress_id: TaskID, report: Callable, run_stats: UploadRunStats | None) -> tuple[bytes, str]:
+        """Return the file's SHA-1 as (bytes, base64), from the caller, the hash cache, or by hashing the file."""
+        if hash_value:
+            return convert_sha1_hash(hash_value)
+        if self.hash_cache is not None and (cached := self.hash_cache.get(file_path)) is not None:
+            if run_stats:
+                run_stats.count_cached_hash()
+            return convert_sha1_hash(cached)
+        for _ in range(3):
+            before = file_path.stat()
+            hash_bytes, hash_b64 = calculate_sha1_hash(file_path, progress, file_progress_id, lambda completed, _total: report("hashing", completed))
+            after = file_path.stat()
+            if (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns):
+                if self.hash_cache is not None:
+                    self.hash_cache.put(file_path, hash_bytes, hashed_version=(before.st_size, before.st_mtime_ns))
+                return hash_bytes, hash_b64
+            self.logger.warning(f"{file_path.name} changed while it was hashed, hashing it again")
+        raise RuntimeError(f"{file_path} keeps changing while it is hashed")
+
     def _upload_file(
         self,
         file_path: str | Path,
@@ -175,6 +233,10 @@ class Client:
         filename: str | None = None,
         skip_existing_filenames: bool = False,
         progress_callback: ProgressCallback | None = None,
+        run_stats: UploadRunStats | None = None,
+        journal: UploadJournal | None = None,
+        rate_limiter: RateLimiter | None = None,
+        network_wait: float = 0,
     ) -> dict[str, str]:
         """
         Upload a single file to Google Photos.
@@ -190,6 +252,12 @@ class Client:
             delete_from_host: Whether to delete the file from host immediately after successful upload.
             filename: Custom filename to use instead of the actual filename.
             skip_existing_filenames: Skip uploading if a file with the same name already exists in local cache.
+            progress_callback: Optional callback receiving versioned upload progress events.
+            run_stats: Counters of the current run, updated with this file's outcome.
+            journal: Upload journal of the current run, updated with this file's outcome.
+            rate_limiter: Shared limiter capping the total upload speed.
+            network_wait: When the connection drops, wait up to this many seconds for it to return
+                and retry the file. 0 fails the file at once.
 
         Returns:
             dict[str, str]: A dictionary mapping the absolute file path to its Google Photos media key.
@@ -203,106 +271,167 @@ class Client:
         file_path = Path(file_path)
         file_progress_id = progress.add_task(description="")
         try:
-            file_size = file_path.stat().st_size
-            effective_filename = filename if filename else file_path.name
-
-            def report(phase: UploadPhase, completed: int = 0) -> None:
-                if not progress_callback:
-                    return
-                event: UploadProgressEvent = {
-                    "version": 1,
-                    "type": "progress",
-                    "operation": "upload",
-                    "phase": phase,
-                    "path": file_path.absolute().as_posix(),
-                    "filename": effective_filename,
-                    "bytes_completed": completed,
-                    "bytes_total": file_size,
-                }
+            network_retries = 0
+            while True:
                 try:
-                    progress_callback(event)
-                except Exception as error:
-                    self.logger.warning(f"Progress callback failed: {error}")
-
-            if hash_value:
-                hash_bytes, hash_b64 = convert_sha1_hash(hash_value)
-            else:
-                hash_bytes, hash_b64 = calculate_sha1_hash(file_path, progress, file_progress_id, lambda completed, _total: report("hashing", completed))
-
-            if not force_upload:
-                report("checking")
-                progress.update(task_id=file_progress_id, description=f"Checking: {file_path.name}")
-                if remote_media_key := self.api.find_remote_media_by_hash(hash_bytes):
-                    report("skipped", file_size)
-                    if delete_from_host:
-                        self.logger.info(f"{file_path} deleting from host")
-                        file_path.unlink()
-                    return {file_path.absolute().as_posix(): remote_media_key}
-
-            upload_token = self.api.get_upload_token(hash_b64, file_size)
-            progress.reset(task_id=file_progress_id)
-            progress.update(task_id=file_progress_id, description=f"Uploading: {file_path.name}")
-            with progress.open(file_path, "rb", task_id=file_progress_id) as file:
-                report("uploading")
-                upload_response = self.api.upload_file(file=_ProgressReader(file, file_size, lambda completed, _total: report("uploading", completed)), upload_token=upload_token)
-            report("finalizing", file_size)
-            progress.update(task_id=file_progress_id, description=f"Finalizing Upload: {file_path.name}")
-            last_modified_timestamp = int(file_path.stat().st_mtime)
-            model = "Pixel XL"
-            quality = "original"
-            if saver:
-                quality = "saver"
-                model = "Pixel 2"
-            if use_quota:
-                model = "Pixel 8"
-            media_key = self.api.commit_upload(
-                upload_response_decoded=upload_response,
-                file_name=effective_filename,
-                sha1_hash=hash_bytes,
-                upload_timestamp=last_modified_timestamp,
-                model=model,
-                quality=quality,
-            )
-
-            # Record the uploaded file in local remote_media cache database
-            try:
-                mimetype, _ = mimetypes.guess_type(file_path)
-                is_video = mimetype and mimetype.startswith("video/")
-                item_type = 2 if is_video else 1
-
-                new_item = MediaItem(
-                    media_key=media_key,
-                    file_name=effective_filename,
-                    dedup_key="",
-                    is_canonical=True,
-                    type=item_type,
-                    caption="",
-                    collection_id="",
-                    size_bytes=file_size,
-                    quota_charged_bytes=0,
-                    origin="",
-                    content_version=1,
-                    utc_timestamp=last_modified_timestamp,
-                    server_creation_timestamp=last_modified_timestamp,
-                )
-                with Storage(self.db_path) as storage:
-                    storage.update([new_item])
-            except Exception as db_err:
-                self.logger.debug(f"Failed to record uploaded media in database cache: {db_err}")
-
-            # Delete file immediately after successful upload if requested
-            if delete_from_host:
-                self.logger.info(f"{file_path} deleting from host")
-                file_path.unlink()
-
-            report("complete", file_size)
-            return {file_path.absolute().as_posix(): media_key}
+                    result, status, size = self._upload_file_attempt(
+                        file_path,
+                        hash_value,
+                        progress,
+                        file_progress_id,
+                        force_upload=force_upload,
+                        use_quota=use_quota,
+                        saver=saver,
+                        delete_from_host=delete_from_host,
+                        filename=filename,
+                        progress_callback=progress_callback,
+                        run_stats=run_stats,
+                        rate_limiter=rate_limiter,
+                        journal=journal,
+                    )
+                    break
+                except Exception as e:
+                    if network_wait <= 0 or network_retries >= NETWORK_RETRIES or not is_network_error(e):
+                        raise
+                    network_retries += 1
+                    if run_stats:
+                        run_stats.count_network_wait()
+                    self.logger.warning(f"Network problem while uploading {file_path.name}: {e}. Waiting for the connection to return...")
+                    progress.update(task_id=file_progress_id, description=f"Waiting for network: {file_path.name}")
+                    if not wait_for_network(network_wait, proxy=self.proxy):
+                        raise
+                    self.logger.info(f"Connection is back. Retrying {file_path.name}")
+            if run_stats:
+                run_stats.record(status, size)
+            if journal:
+                journal.mark(file_path, "done" if status == "uploaded" else "skipped", media_key=next(iter(result.values())))
+            return result
         except Exception as e:
             self.logger.error(f"Error uploading file {file_path}: {e}")
             self._log_failed_or_skipped(file_path.absolute().as_posix(), "FAIL", str(e))
+            if run_stats:
+                run_stats.record("failed")
+            if journal:
+                journal.mark(file_path, "failed", error=str(e))
             raise
         finally:
             progress.update(file_progress_id, visible=False)
+
+    def _upload_file_attempt(
+        self,
+        file_path: Path,
+        hash_value: bytes | str | None,
+        progress: Progress,
+        file_progress_id: TaskID,
+        force_upload: bool,
+        use_quota: bool,
+        saver: bool,
+        delete_from_host: bool,
+        filename: str | None,
+        progress_callback: ProgressCallback | None,
+        run_stats: UploadRunStats | None,
+        rate_limiter: RateLimiter | None,
+        journal: UploadJournal | None = None,
+    ) -> tuple[dict[str, str], Literal["uploaded", "skipped"], int]:
+        """One attempt at uploading a file. Returns (path to media key, outcome, file size)."""
+
+        def delete_from_host_file(status: ItemStatus, media_key: str) -> None:
+            # Record the media key durably first: once the file is gone, the journal is the only trace of it
+            if journal:
+                journal.mark(file_path, status, media_key=media_key, durable=True)
+            self.logger.info(f"{file_path} deleting from host")
+            file_path.unlink()
+
+        file_size = file_path.stat().st_size
+        effective_filename = filename if filename else file_path.name
+
+        def report(phase: UploadPhase, completed: int = 0) -> None:
+            if not progress_callback:
+                return
+            event: UploadProgressEvent = {
+                "version": 1,
+                "type": "progress",
+                "operation": "upload",
+                "phase": phase,
+                "path": file_path.absolute().as_posix(),
+                "filename": effective_filename,
+                "bytes_completed": completed,
+                "bytes_total": file_size,
+            }
+            try:
+                progress_callback(event)
+            except Exception as error:
+                self.logger.warning(f"Progress callback failed: {error}")
+
+        hash_bytes, hash_b64 = self._resolve_hash(file_path, hash_value, progress, file_progress_id, report, run_stats)
+
+        if not force_upload:
+            report("checking")
+            progress.update(task_id=file_progress_id, description=f"Checking: {file_path.name}")
+            if remote_media_key := self.api.find_remote_media_by_hash(hash_bytes):
+                report("skipped", file_size)
+                if delete_from_host:
+                    delete_from_host_file("skipped", remote_media_key)
+                return {file_path.absolute().as_posix(): remote_media_key}, "skipped", file_size
+
+        upload_token = self.api.get_upload_token(hash_b64, file_size)
+        progress.reset(task_id=file_progress_id)
+        progress.update(task_id=file_progress_id, description=f"Uploading: {file_path.name}")
+        with progress.open(file_path, "rb", task_id=file_progress_id) as file:
+            report("uploading")
+            reader = _ProgressReader(file, file_size, lambda completed, _total: report("uploading", completed), rate_limiter=rate_limiter)
+            upload_response = self.api.upload_file(file=reader, upload_token=upload_token)
+        report("finalizing", file_size)
+        progress.update(task_id=file_progress_id, description=f"Finalizing Upload: {file_path.name}")
+        last_modified_timestamp = int(file_path.stat().st_mtime)
+        model = "Pixel XL"
+        quality = "original"
+        if saver:
+            quality = "saver"
+            model = "Pixel 2"
+        if use_quota:
+            model = "Pixel 8"
+        media_key = self.api.commit_upload(
+            upload_response_decoded=upload_response,
+            file_name=effective_filename,
+            sha1_hash=hash_bytes,
+            upload_timestamp=last_modified_timestamp,
+            model=model,
+            quality=quality,
+        )
+
+        # Record the uploaded file in local remote_media cache database
+        try:
+            mimetype, _ = mimetypes.guess_type(file_path)
+            is_video = mimetype and mimetype.startswith("video/")
+            item_type = 2 if is_video else 1
+
+            new_item = MediaItem(
+                media_key=media_key,
+                file_name=effective_filename,
+                dedup_key="",
+                is_canonical=True,
+                type=item_type,
+                caption="",
+                collection_id="",
+                size_bytes=file_size,
+                quota_charged_bytes=0,
+                origin="",
+                content_version=1,
+                utc_timestamp=last_modified_timestamp,
+                server_creation_timestamp=last_modified_timestamp,
+            )
+            with Storage(self.db_path) as storage:
+                storage.update([new_item])
+        except Exception as db_err:
+            self.logger.debug(f"Failed to record uploaded media in database cache: {db_err}")
+
+        # Delete file immediately after successful upload if requested
+        if delete_from_host:
+            delete_from_host_file("done", media_key)
+
+        report("complete", file_size)
+        return {file_path.absolute().as_posix(): media_key}, "uploaded", file_size
 
     @staticmethod
     def _add_raw_mimetypes() -> None:
@@ -426,6 +555,9 @@ class Client:
         filter_path: bool = False,
         skip_existing_filenames: bool = False,
         progress_callback: ProgressCallback | None = None,
+        limit_rate: str | int | None = None,
+        network_wait: float = DEFAULT_NETWORK_WAIT,
+        journal: bool = True,
     ) -> dict[str, str]:
         """
         Upload one or more files or directories to Google Photos.
@@ -473,6 +605,12 @@ class Client:
             filter_path: If True, check for matches in the full path instead of just the filename.
             skip_existing_filenames: If True, syncs cache first and skips duplicate filenames.
             progress_callback: Optional callback receiving versioned upload progress events.
+            limit_rate: Cap on the total upload speed across all threads, as bytes per second or a size
+                such as "500K" or "2M". None means no limit.
+            network_wait: When the connection drops, wait up to this many seconds for it to return and
+                retry the file instead of failing it. 0 disables waiting. Defaults to 30 minutes.
+            journal: Record the run in an upload journal so `resume_upload()` can continue it if it is
+                interrupted or some files fail. Defaults to True.
 
         Returns:
             dict[str, str]: A dictionary mapping absolute file paths to their Google Photos media keys.
@@ -487,6 +625,7 @@ class Client:
         """
         if album_name and album_id:
             raise ValueError("`album_name` and `album_id` are mutually exclusive.")
+        rate_limit = parse_rate(limit_rate)
 
         if skip_existing_filenames:
             self.logger.info("Synchronizing local media cache from Google Photos...")
@@ -502,24 +641,272 @@ class Client:
             filter_path,
         )
 
-        results = self._upload_concurrently(
+        options = {
+            "album_name": album_name,
+            "album_id": album_id,
+            "use_quota": use_quota,
+            "saver": saver,
+            "force_upload": force_upload,
+            "delete_from_host": delete_from_host,
+            "skip_existing_filenames": skip_existing_filenames,
+            "network_wait": network_wait,
+        }
+        upload_journal = None
+        if journal:
+            items = {Path(path): (dict(value) if isinstance(value, dict) else {"hash": value}) for path, value in path_hash_pairs.items()}
+            try:
+                upload_journal = UploadJournal.create(self.journal_path, items, options)
+            except OSError as error:
+                self.logger.warning(f"Could not write the upload journal ({error}). This run cannot be resumed with `gpmc --resume`.")
+
+        return self._run_upload(
             path_hash_pairs,
+            options,
+            journal=upload_journal,
             threads=threads,
             show_progress=show_progress,
-            force_upload=force_upload,
-            use_quota=use_quota,
-            saver=saver,
-            delete_from_host=delete_from_host,
-            skip_existing_filenames=skip_existing_filenames,
             progress_callback=progress_callback,
+            rate_limit=rate_limit,
+            network_wait=network_wait,
         )
 
-        if album_id:
+    def resume_upload(
+        self,
+        show_progress: bool = False,
+        threads: int = 1,
+        progress_callback: ProgressCallback | None = None,
+        limit_rate: str | int | None = None,
+        network_wait: float | None = None,
+    ) -> dict[str, str]:
+        """
+        Continue the last upload run that did not finish (stopped, crashed, lost its connection, or had failed files).
+
+        Pending and failed files are uploaded again with the options of the original run, then the
+        album step runs if it had not finished. Files already in Google Photos are skipped by the hash check.
+
+        Args:
+            show_progress: Whether to display upload progress in the console.
+            threads: Number of concurrent upload threads.
+            progress_callback: Optional callback receiving versioned upload progress events.
+            limit_rate: Cap on the total upload speed, e.g. "2M" or bytes per second.
+            network_wait: Seconds to wait for a lost connection to return before failing a file. 0 disables waiting.
+                None uses the value of the original run.
+
+        Returns:
+            dict[str, str]: Every file of the original run that reached Google Photos, mapped to its media key.
+
+        Raises:
+            ValueError: If there is no unfinished upload to resume.
+        """
+        upload_journal = UploadJournal.load(self.journal_path)
+        if upload_journal is None or upload_journal.is_complete():
+            raise ValueError("There is no unfinished upload to resume.")
+
+        path_hash_pairs: dict[Path, UploadOptions] = {}
+        for path_str, item in upload_journal.unfinished().items():
+            path = Path(path_str)
+            if not path.is_file():
+                self.logger.warning(f"{path} no longer exists, skipping it")
+                upload_journal.mark(path, "skipped", error="File no longer exists")
+                continue
+            path_hash_pairs[path] = {"hash": item.get("hash"), "filename": item.get("filename")}
+
+        counts = upload_journal.counts()
+        self.logger.info(f"Resuming upload: {len(path_hash_pairs)} files left, {counts['done'] + counts['skipped']} already finished")
+        return self._run_upload(
+            path_hash_pairs,
+            upload_journal.options,
+            journal=upload_journal,
+            threads=threads,
+            show_progress=show_progress,
+            progress_callback=progress_callback,
+            rate_limit=parse_rate(limit_rate),
+            network_wait=upload_journal.options.get("network_wait", DEFAULT_NETWORK_WAIT) if network_wait is None else network_wait,
+        )
+
+    def pending_upload(self) -> dict[str, int] | None:
+        """
+        Describe the unfinished upload run that `resume_upload()` would continue.
+
+        Returns:
+            dict[str, int] | None: Item counts by status (pending, done, skipped, failed), or None if there is nothing to resume.
+        """
+        upload_journal = UploadJournal.load(self.journal_path)
+        if upload_journal is None or upload_journal.is_complete():
+            return None
+        return upload_journal.counts()
+
+    def upload_stats(self) -> dict[str, Any]:
+        """All-time upload totals for this account: runs, files and bytes uploaded, skipped and failed files, time spent uploading."""
+        return UploadStatsStore(self.stats_path).load()
+
+    def _run_upload(
+        self,
+        path_hash_pairs: TargetMapping,
+        options: dict[str, Any],
+        journal: UploadJournal | None,
+        threads: int,
+        show_progress: bool,
+        progress_callback: ProgressCallback | None,
+        rate_limit: int | None,
+        network_wait: float,
+    ) -> dict[str, str]:
+        """Upload, add to albums, and keep the journal, hash cache and statistics up to date."""
+        run_stats = UploadRunStats()
+        self.last_run_stats = run_stats
+        try:
+            results = self._upload_concurrently(
+                path_hash_pairs,
+                threads=threads,
+                show_progress=show_progress,
+                force_upload=options.get("force_upload", False),
+                use_quota=options.get("use_quota", False),
+                saver=options.get("saver", False),
+                delete_from_host=options.get("delete_from_host", False),
+                skip_existing_filenames=options.get("skip_existing_filenames", False),
+                progress_callback=progress_callback,
+                run_stats=run_stats,
+                journal=journal,
+                rate_limiter=RateLimiter(rate_limit) if rate_limit else None,
+                network_wait=network_wait,
+            )
+        finally:
+            run_stats.finish()
+            if self.hash_cache is not None:
+                self.hash_cache.save()
+            if journal:
+                journal.save(force=True)
+            UploadStatsStore(self.stats_path).add_run(run_stats)
+            self.logger.info(summarize_run(run_stats))
+
+        if journal:
+            # Include files finished by an earlier, interrupted attempt of this run
+            results = journal.media_keys() | results
+
+        album_name = options.get("album_name")
+        album_id = options.get("album_id")
+        if journal and (album_name or album_id):
+            self._journaled_album_step(journal, album_name, album_id, show_progress)
+        elif results and album_id:
             self.add_to_existing_album(list(results.values()), album_id, show_progress)
-        elif album_name:
+        elif results and album_name:
             self._handle_album_creation(results, album_name, show_progress)
 
+        if journal:
+            if journal.is_complete():
+                journal.remove()
+            else:
+                counts = journal.counts()
+                self.logger.warning(f"{counts['failed']} files failed and {counts['pending']} were not attempted. Run `gpmc --resume` to retry them.")
+
         return results
+
+    def _journaled_album_step(self, journal: UploadJournal, album_name: str | None, album_id: str | None, show_progress: bool) -> None:
+        """
+        Add every uploaded file of a journaled run to its album, saving progress after each batch.
+
+        Created albums are remembered in the journal, so a resumed run appends to them instead of
+        creating new ones, and files recovered by a resume join the same album.
+        """
+        pending = journal.album_pending()
+        groups: dict[str, list[str]] = {}
+        for path in sorted(pending):
+            group = album_id or (Path(path).parent.resolve().as_posix() if album_name == "AUTO" else album_name)
+            groups.setdefault(group, []).append(path)
+
+        progress = self._album_progress()
+        context = (show_progress and Live(progress)) or nullcontext()
+        with context:
+            for group, paths in groups.items():
+                name = Path(group).name if album_name == "AUTO" else album_name
+                task = progress.add_task(f"[bold yellow]Adding items to album[/bold yellow] [cyan]{album_id or name}[/cyan]:", total=len(paths))
+                for i in range(0, len(paths), ALBUM_BATCH_SIZE):
+                    batch = paths[i : i + ALBUM_BATCH_SIZE]
+                    keys = [pending[path] for path in batch]
+                    if album_id:
+                        self.api.add_media_to_album(album_media_key=album_id, media_keys=keys)
+                        journal.mark_in_album(batch, group, album_id)
+                    else:
+                        albums = journal.albums(group)
+                        if albums and albums[-1][1] + len(batch) <= ALBUM_ITEM_LIMIT:
+                            self.api.add_media_to_album(album_media_key=albums[-1][0], media_keys=keys)
+                            journal.mark_in_album(batch, group, albums[-1][0])
+                        else:
+                            # The first album keeps the plain name; albums past the item limit get a number
+                            current_name = f"{name} {len(albums) + 1}" if albums else name
+                            album_key = self.api.create_album(album_name=current_name, media_keys=keys)
+                            journal.mark_in_album(batch, group, album_key, new_album=True)
+                    progress.update(task, advance=len(batch))
+        journal.update_album_done()
+
+    def dry_run(
+        self,
+        target: str | Path | Sequence[str | Path] | TargetMapping,
+        recursive: bool = False,
+        threads: int = 1,
+        show_progress: bool = False,
+        force_upload: bool = False,
+        filter_exp: str = "",
+        filter_exclude: bool = False,
+        filter_regex: bool = False,
+        filter_ignore_case: bool = False,
+        filter_path: bool = False,
+    ) -> dict[str, Any]:
+        """
+        Report which files an upload would send and which are already in Google Photos, without uploading anything.
+
+        Files are selected and filtered exactly like `upload()` and hashed through the hash cache.
+
+        Returns:
+            dict: {
+                "entries": [{"path": str, "size": int, "uploaded": bool, "media_key": str | None}, ...],
+                "uploaded_count": int, "uploaded_bytes": int,  # already in Google Photos
+                "upload_count": int, "upload_bytes": int,      # would be uploaded
+            }
+        """
+        path_hash_pairs = self._handle_target_input(target, recursive, filter_exp, filter_exclude, filter_regex, filter_ignore_case, filter_path)
+        progress = Progress(
+            TextColumn("[bold yellow]Checking files:"),
+            SpinnerColumn(),
+            MofNCompleteColumn(),
+            TimeElapsedColumn(),
+            TextColumn("{task.description}"),
+        )
+        hash_progress = Progress(DownloadColumn(), TaskProgressColumn(), TextColumn("{task.description}"))
+        context = (show_progress and Live(Group(hash_progress, progress))) or nullcontext()
+
+        def check(path: Path, value: Any) -> dict[str, Any]:
+            hash_value = value.get("hash") if isinstance(value, dict) else value
+            task_id = hash_progress.add_task(description="")
+            try:
+                hash_bytes, _ = self._resolve_hash(path, hash_value, hash_progress, task_id, lambda *_: None, None)
+            finally:
+                hash_progress.update(task_id, visible=False)
+            media_key = None if force_upload else self.api.find_remote_media_by_hash(hash_bytes)
+            return {"path": path.absolute().as_posix(), "size": path.stat().st_size, "uploaded": bool(media_key), "media_key": media_key}
+
+        entries = []
+        task = progress.add_task("", total=len(path_hash_pairs))
+        try:
+            with context, ThreadPoolExecutor(max_workers=threads) as executor:
+                futures = [executor.submit(check, Path(path), value) for path, value in path_hash_pairs.items()]
+                for future in as_completed(futures):
+                    entries.append(future.result())
+                    progress.advance(task)
+        finally:
+            if self.hash_cache is not None:
+                self.hash_cache.save()
+
+        entries.sort(key=lambda entry: entry["path"])
+        uploaded = [entry for entry in entries if entry["uploaded"]]
+        to_upload = [entry for entry in entries if not entry["uploaded"]]
+        return {
+            "entries": entries,
+            "uploaded_count": len(uploaded),
+            "uploaded_bytes": sum(entry["size"] for entry in uploaded),
+            "upload_count": len(to_upload),
+            "upload_bytes": sum(entry["size"] for entry in to_upload),
+        }
 
     def _handle_target_input(
         self,
@@ -646,6 +1033,10 @@ class Client:
         delete_from_host: bool,
         skip_existing_filenames: bool = False,
         progress_callback: ProgressCallback | None = None,
+        run_stats: UploadRunStats | None = None,
+        journal: UploadJournal | None = None,
+        rate_limiter: RateLimiter | None = None,
+        network_wait: float = 0,
     ) -> dict[str, str]:
         """
         Upload files concurrently to Google Photos.
@@ -660,6 +1051,11 @@ class Client:
             saver: Upload in storage saver quality.
             delete_from_host: Delete each file immediately after successful upload.
             skip_existing_filenames: Skip uploading if filename exists in local cache DB.
+            progress_callback: Optional callback receiving versioned upload progress events.
+            run_stats: Counters of the current run.
+            journal: Upload journal of the current run.
+            rate_limiter: Shared limiter capping the total upload speed.
+            network_wait: Seconds to wait for a lost connection before failing a file.
 
         Returns:
             dict[str, str]: Dictionary mapping file paths to media keys.
@@ -700,6 +1096,8 @@ class Client:
                 if effective_filename in existing_filenames or effective_filename in seen_in_batch:
                     self.logger.warning(f"Filename '{effective_filename}' already exists in destination. Skipping file: {path.name}")
                     self._log_failed_or_skipped(path.absolute().as_posix(), "SKIP", "Filename already exists in destination")
+                    if journal:
+                        journal.mark(path, "skipped", error="Filename already exists in destination")
                 else:
                     seen_in_batch.add(effective_filename)
                     filtered_pairs[path] = value
@@ -755,6 +1153,10 @@ class Client:
                         filename=filename,
                         skip_existing_filenames=skip_existing_filenames,
                         progress_callback=progress_callback,
+                        run_stats=run_stats,
+                        journal=journal,
+                        rate_limiter=rate_limiter,
+                        network_wait=network_wait,
                     )
                 ] = (path, value)
             for future in as_completed(futures):

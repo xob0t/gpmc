@@ -5,12 +5,14 @@ import threading
 from pprint import pp
 
 from .api import DEFAULT_TIMEOUT
-from .client import Client
+from .client import DEFAULT_NETWORK_WAIT, Client
+from .rate_limit import parse_rate
+from .stats import UploadStatsStore, format_bytes
 
 
 def main():
     parser = argparse.ArgumentParser(description="Google Photos mobile client.", formatter_class=argparse.RawTextHelpFormatter)
-    parser.add_argument("path", type=str, help="Path to the file or directory to upload.")
+    parser.add_argument("path", type=str, nargs="?", help="Path to the file or directory to upload. Not needed with --resume or --stats.")
     parser.add_argument("--auth_data", type=str, help="Google auth data for authentication. If not provided, `GP_AUTH_DATA` env variable will be used.")
     album_group = parser.add_mutually_exclusive_group()
     album_group.add_argument(
@@ -37,6 +39,17 @@ def main():
     parser.add_argument("--saver", action="store_true", help="Upload files in storage saver quality.")
     parser.add_argument("--timeout", type=int, default=30, help=f"Requests timeout, seconds. Defaults to {DEFAULT_TIMEOUT}.")
     parser.add_argument("--skip-existing-filenames", action="store_true", help="Synchronize cache and skip uploading files with duplicate filenames.")
+    parser.add_argument("--dry-run", action="store_true", help="Report which files are already in Google Photos and which would be uploaded. Uploads nothing.")
+    parser.add_argument("--resume", action="store_true", help="Continue the last upload that was interrupted or had failed files, with its original options.")
+    parser.add_argument("--stats", action="store_true", help="Show all-time upload totals for the account and exit.")
+    parser.add_argument("--json", action="store_true", help="With --dry-run or --stats, print the result as JSON.")
+    parser.add_argument("--limit-rate", type=str, help="Cap the total upload speed, e.g. 500K, 2M or 1G (bytes per second, binary units).")
+    parser.add_argument(
+        "--network-wait",
+        type=int,
+        help=f"When the connection drops, wait up to this many seconds to return, then retry the file. 0 fails it at once. Defaults to {DEFAULT_NETWORK_WAIT}; --resume reuses the original run's.",
+    )
+    parser.add_argument("--no-hash-cache", action="store_true", help="Hash every file again instead of reusing hashes of files that did not change.")
     parser.add_argument("--log-level", type=str, default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"], help="Set the logging level (default: INFO)")
 
     filter_group = parser.add_argument_group("File Filter Options")
@@ -56,13 +69,67 @@ def main():
 
     if (args.exclude or args.regex or args.ignore_case or args.match_path) and not args.filter:
         parser.error("--filter is required when using any of --exclude, --regex, --ignore-case, or --match-path")
+    if sum((args.dry_run, args.resume, args.stats)) > 1:
+        parser.error("--dry-run, --resume and --stats cannot be combined")
+    if args.resume and args.path:
+        parser.error("--resume continues the last run with its own files; do not pass a path")
+    if not args.path and not (args.resume or args.stats):
+        parser.error("the path argument is required")
+    if args.json and not (args.dry_run or args.stats):
+        parser.error("--json only applies to --dry-run and --stats")
+    try:
+        parse_rate(args.limit_rate)
+    except ValueError as error:
+        parser.error(str(error))
 
     client = Client(
         auth_data=args.auth_data,
         timeout=args.timeout,
         log_level=args.log_level,
         proxy=args.proxy,
+        hash_cache=not args.no_hash_cache,
     )
+
+    if args.stats:
+        totals = client.upload_stats()
+        print(json.dumps(totals, indent=2) if args.json else UploadStatsStore.describe(totals))
+        return
+
+    if args.dry_run:
+        report = client.dry_run(
+            target=args.path,
+            recursive=args.recursive,
+            threads=args.threads,
+            show_progress=args.progress,
+            force_upload=args.force_upload,
+            filter_exp=args.filter,
+            filter_exclude=args.exclude,
+            filter_regex=args.regex,
+            filter_ignore_case=args.ignore_case,
+            filter_path=args.match_path,
+        )
+        if args.json:
+            print(json.dumps(report, indent=2))
+        else:
+            for entry in report["entries"]:
+                print(f"{'uploaded' if entry['uploaded'] else 'upload  '}  {format_bytes(entry['size']):>10}  {entry['path']}")
+            print(f"\nAlready in Google Photos: {report['uploaded_count']} files ({format_bytes(report['uploaded_bytes'])})")
+            print(f"Would upload:             {report['upload_count']} files ({format_bytes(report['upload_bytes'])})")
+        return
+
+    if args.resume:
+        if client.pending_upload() is None:
+            parser.exit(1, "gpmc: there is no unfinished upload to resume\n")
+        output = client.resume_upload(
+            show_progress=args.progress,
+            threads=args.threads,
+            progress_callback=emit_json_progress if args.json_progress else None,
+            limit_rate=args.limit_rate,
+            network_wait=args.network_wait,
+        )
+        pp(output)
+        return
+
     output = client.upload(
         target=args.path,
         album_name=args.album,
@@ -81,6 +148,8 @@ def main():
         filter_path=args.match_path,
         skip_existing_filenames=args.skip_existing_filenames,
         progress_callback=emit_json_progress if args.json_progress else None,
+        limit_rate=args.limit_rate,
+        network_wait=DEFAULT_NETWORK_WAIT if args.network_wait is None else args.network_wait,
     )
     pp(output)
 
