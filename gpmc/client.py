@@ -639,7 +639,10 @@ class Client:
         upload_journal = None
         if journal:
             items = {Path(path): (dict(value) if isinstance(value, dict) else {"hash": value}) for path, value in path_hash_pairs.items()}
-            upload_journal = UploadJournal.create(self.journal_path, items, options)
+            try:
+                upload_journal = UploadJournal.create(self.journal_path, items, options)
+            except OSError as error:
+                self.logger.warning(f"Could not write the upload journal ({error}). This run cannot be resumed with `gpmc --resume`.")
 
         return self._run_upload(
             path_hash_pairs,

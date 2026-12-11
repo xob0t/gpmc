@@ -166,6 +166,13 @@ class TestUploadFeatures(unittest.TestCase):
         self.assertEqual(sorted(add.call_args.args[0]), sorted(result.values()))
         self.assertFalse(self.client.journal_path.exists())
 
+    def test_journal_write_failure_is_reported(self):
+        with patch("pathlib.Path.write_text", side_effect=OSError("disk full")), self.assertLogs(self.client.logger, "WARNING") as logs:
+            result = self.client.upload(self.files[0])
+        self.assertEqual(len(result), 1)
+        self.assertTrue(any("cannot be resumed" in line for line in logs.output))
+        self.assertIsNone(self.client.pending_upload())
+
     def test_resume_without_journal(self):
         with self.assertRaises(ValueError):
             self.client.resume_upload()

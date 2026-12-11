@@ -38,6 +38,9 @@ class UploadJournal:
             path: Journal file location.
             items: Mapping of file path to its per-file options (`hash` as bytes or str, `filename`).
             options: The run's upload options, replayed on resume.
+
+        Raises:
+            OSError: If the journal cannot be written, so the run could not be resumed.
         """
         journal_items = {}
         for file_path, item_options in items.items():
@@ -59,7 +62,7 @@ class UploadJournal:
             "items": journal_items,
         }
         journal = cls(path, data)
-        journal.save(force=True)
+        journal.save(force=True, raise_errors=True)
         return journal
 
     @classmethod
@@ -122,8 +125,8 @@ class UploadJournal:
         album_pending = bool(options.get("album_name") or options.get("album_id")) and not self.data.get("album_done")
         return counts["pending"] == 0 and counts["failed"] == 0 and not album_pending
 
-    def save(self, force: bool = False) -> None:
-        """Persist the journal atomically. Without `force`, saves at most once a second."""
+    def save(self, force: bool = False, raise_errors: bool = False) -> None:
+        """Persist the journal atomically. Without `force`, saves at most once a second. Write errors are ignored unless `raise_errors`."""
         now = time.monotonic()
         with self._lock:
             if not force and now - self._last_save < 1:
@@ -136,7 +139,8 @@ class UploadJournal:
             tmp_path.write_text(data, encoding="utf-8")
             tmp_path.replace(self.path)
         except OSError:
-            pass
+            if raise_errors:
+                raise
 
     def remove(self) -> None:
         """Delete the journal file."""
