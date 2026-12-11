@@ -62,19 +62,33 @@ class HashCache:
             return None
         with self._lock:
             entry = self._entries.get(key)
-        if not entry or entry.get("size") != stat.st_size or entry.get("mtime") != stat.st_mtime_ns:
+        if not isinstance(entry, dict) or entry.get("size") != stat.st_size or entry.get("mtime") != stat.st_mtime_ns:
             return None
         try:
-            return base64.b64decode(entry["sha1"])
-        except (KeyError, ValueError):
+            digest = base64.b64decode(entry["sha1"], validate=True)
+        except (KeyError, TypeError, ValueError):
+            digest = b""
+        if len(digest) != 20:
+            with self._lock:
+                self._entries.pop(key, None)
+                self._dirty = True
             return None
+        return digest
 
-    def put(self, file_path: str | Path, sha1_hash: bytes) -> None:
-        """Remember the SHA-1 digest of `file_path` for its current size and modification time."""
+    def put(self, file_path: str | Path, sha1_hash: bytes, hashed_version: tuple[int, int] | None = None) -> None:
+        """
+        Remember the SHA-1 digest of `file_path` for its current size and modification time.
+
+        Args:
+            hashed_version: (size, mtime_ns) taken before hashing. When given, nothing is stored
+                if the file changed since, because the digest may belong to an older version.
+        """
         file_path = Path(file_path)
         try:
             stat = file_path.stat()
         except OSError:
+            return
+        if hashed_version is not None and hashed_version != (stat.st_size, stat.st_mtime_ns):
             return
         entry = {"size": stat.st_size, "mtime": stat.st_mtime_ns, "sha1": base64.b64encode(sha1_hash).decode()}
         with self._lock:

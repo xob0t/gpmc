@@ -47,8 +47,7 @@ def main():
     parser.add_argument(
         "--network-wait",
         type=int,
-        default=DEFAULT_NETWORK_WAIT,
-        help=f"When the connection drops, wait up to this many seconds for it to return and retry the file. 0 fails the file at once. Defaults to {DEFAULT_NETWORK_WAIT}.",
+        help=f"When the connection drops, wait up to this many seconds to return, then retry the file. 0 fails it at once. Defaults to {DEFAULT_NETWORK_WAIT}; --resume reuses the original run's.",
     )
     parser.add_argument("--no-hash-cache", action="store_true", help="Hash every file again instead of reusing hashes of files that did not change.")
     parser.add_argument("--log-level", type=str, default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"], help="Set the logging level (default: INFO)")
@@ -150,7 +149,7 @@ def main():
         skip_existing_filenames=args.skip_existing_filenames,
         progress_callback=emit_json_progress if args.json_progress else None,
         limit_rate=args.limit_rate,
-        network_wait=args.network_wait,
+        network_wait=DEFAULT_NETWORK_WAIT if args.network_wait is None else args.network_wait,
     )
     pp(output)
 

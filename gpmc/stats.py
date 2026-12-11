@@ -2,7 +2,7 @@
 
 import json
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 from threading import Lock
 from typing import Any
@@ -55,7 +55,7 @@ class UploadRunStats:
         return self.uploaded_bytes / self.duration if self.duration > 0 else 0.0
 
     def as_dict(self) -> dict[str, Any]:
-        data = {key: value for key, value in asdict(self).items() if not key.startswith("_")}
+        data = {f.name: getattr(self, f.name) for f in fields(self) if not f.name.startswith("_")}
         data["duration_seconds"] = round(self.duration, 3)
         data["average_speed_bytes_per_second"] = round(self.average_speed)
         return data

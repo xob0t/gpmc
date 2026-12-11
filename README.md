@@ -142,8 +142,8 @@ options:
   --limit-rate LIMIT_RATE
                         Cap the total upload speed, e.g. 500K, 2M or 1G (bytes per second, binary units).
   --network-wait NETWORK_WAIT
-                        When the connection drops, wait up to this many seconds for it to return and retry the file.
-                        0 fails the file at once. Defaults to 1800.
+                        When the connection drops, wait up to this many seconds for it to return, then retry the file.
+                        0 fails it at once. Defaults to 1800; --resume reuses the original run's.
   --no-hash-cache       Hash every file again instead of reusing hashes of files that did not change.
   --log-level {DEBUG,INFO,WARNING,ERROR,CRITICAL}
                         Set the logging level (default: INFO)

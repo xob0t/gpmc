@@ -37,7 +37,7 @@ from .models import MediaItem
 from .network import is_network_error, wait_for_network
 from .rate_limit import RateLimiter, parse_rate
 from .stats import UploadRunStats, UploadStatsStore, summarize_run
-from .upload_journal import UploadJournal
+from .upload_journal import ItemStatus, UploadJournal
 
 # Make Ctrl+C work for cancelling threads
 signal.signal(signal.SIGINT, signal.SIG_DFL)
@@ -210,10 +210,16 @@ class Client:
             if run_stats:
                 run_stats.count_cached_hash()
             return convert_sha1_hash(cached)
-        hash_bytes, hash_b64 = calculate_sha1_hash(file_path, progress, file_progress_id, lambda completed, _total: report("hashing", completed))
-        if self.hash_cache is not None:
-            self.hash_cache.put(file_path, hash_bytes)
-        return hash_bytes, hash_b64
+        for _ in range(3):
+            before = file_path.stat()
+            hash_bytes, hash_b64 = calculate_sha1_hash(file_path, progress, file_progress_id, lambda completed, _total: report("hashing", completed))
+            after = file_path.stat()
+            if (before.st_size, before.st_mtime_ns) == (after.st_size, after.st_mtime_ns):
+                if self.hash_cache is not None:
+                    self.hash_cache.put(file_path, hash_bytes, hashed_version=(before.st_size, before.st_mtime_ns))
+                return hash_bytes, hash_b64
+            self.logger.warning(f"{file_path.name} changed while it was hashed, hashing it again")
+        raise RuntimeError(f"{file_path} keeps changing while it is hashed")
 
     def _upload_file(
         self,
@@ -281,6 +287,7 @@ class Client:
                         progress_callback=progress_callback,
                         run_stats=run_stats,
                         rate_limiter=rate_limiter,
+                        journal=journal,
                     )
                     break
                 except Exception as e:
@@ -324,8 +331,17 @@ class Client:
         progress_callback: ProgressCallback | None,
         run_stats: UploadRunStats | None,
         rate_limiter: RateLimiter | None,
+        journal: UploadJournal | None = None,
     ) -> tuple[dict[str, str], Literal["uploaded", "skipped"], int]:
         """One attempt at uploading a file. Returns (path to media key, outcome, file size)."""
+
+        def delete_from_host_file(status: ItemStatus, media_key: str) -> None:
+            # Record the media key durably first: once the file is gone, the journal is the only trace of it
+            if journal:
+                journal.mark(file_path, status, media_key=media_key, durable=True)
+            self.logger.info(f"{file_path} deleting from host")
+            file_path.unlink()
+
         file_size = file_path.stat().st_size
         effective_filename = filename if filename else file_path.name
 
@@ -355,8 +371,7 @@ class Client:
             if remote_media_key := self.api.find_remote_media_by_hash(hash_bytes):
                 report("skipped", file_size)
                 if delete_from_host:
-                    self.logger.info(f"{file_path} deleting from host")
-                    file_path.unlink()
+                    delete_from_host_file("skipped", remote_media_key)
                 return {file_path.absolute().as_posix(): remote_media_key}, "skipped", file_size
 
         upload_token = self.api.get_upload_token(hash_b64, file_size)
@@ -413,8 +428,7 @@ class Client:
 
         # Delete file immediately after successful upload if requested
         if delete_from_host:
-            self.logger.info(f"{file_path} deleting from host")
-            file_path.unlink()
+            delete_from_host_file("done", media_key)
 
         report("complete", file_size)
         return {file_path.absolute().as_posix(): media_key}, "uploaded", file_size
@@ -635,6 +649,7 @@ class Client:
             "force_upload": force_upload,
             "delete_from_host": delete_from_host,
             "skip_existing_filenames": skip_existing_filenames,
+            "network_wait": network_wait,
         }
         upload_journal = None
         if journal:
@@ -661,7 +676,7 @@ class Client:
         threads: int = 1,
         progress_callback: ProgressCallback | None = None,
         limit_rate: str | int | None = None,
-        network_wait: float = DEFAULT_NETWORK_WAIT,
+        network_wait: float | None = None,
     ) -> dict[str, str]:
         """
         Continue the last upload run that did not finish (stopped, crashed, lost its connection, or had failed files).
@@ -675,6 +690,7 @@ class Client:
             progress_callback: Optional callback receiving versioned upload progress events.
             limit_rate: Cap on the total upload speed, e.g. "2M" or bytes per second.
             network_wait: Seconds to wait for a lost connection to return before failing a file. 0 disables waiting.
+                None uses the value of the original run.
 
         Returns:
             dict[str, str]: Every file of the original run that reached Google Photos, mapped to its media key.
@@ -705,7 +721,7 @@ class Client:
             show_progress=show_progress,
             progress_callback=progress_callback,
             rate_limit=parse_rate(limit_rate),
-            network_wait=network_wait,
+            network_wait=upload_journal.options.get("network_wait", DEFAULT_NETWORK_WAIT) if network_wait is None else network_wait,
         )
 
     def pending_upload(self) -> dict[str, int] | None:
@@ -769,13 +785,12 @@ class Client:
 
         album_name = options.get("album_name")
         album_id = options.get("album_id")
-        if results and not (journal and journal.data.get("album_done")):
-            if album_id:
-                self.add_to_existing_album(list(results.values()), album_id, show_progress)
-            elif album_name:
-                self._handle_album_creation(results, album_name, show_progress)
-            if journal and (album_id or album_name):
-                journal.mark_album_done()
+        if journal and (album_name or album_id):
+            self._journaled_album_step(journal, album_name, album_id, show_progress)
+        elif results and album_id:
+            self.add_to_existing_album(list(results.values()), album_id, show_progress)
+        elif results and album_name:
+            self._handle_album_creation(results, album_name, show_progress)
 
         if journal:
             if journal.is_complete():
@@ -785,6 +800,44 @@ class Client:
                 self.logger.warning(f"{counts['failed']} files failed and {counts['pending']} were not attempted. Run `gpmc --resume` to retry them.")
 
         return results
+
+    def _journaled_album_step(self, journal: UploadJournal, album_name: str | None, album_id: str | None, show_progress: bool) -> None:
+        """
+        Add every uploaded file of a journaled run to its album, saving progress after each batch.
+
+        Created albums are remembered in the journal, so a resumed run appends to them instead of
+        creating new ones, and files recovered by a resume join the same album.
+        """
+        pending = journal.album_pending()
+        groups: dict[str, list[str]] = {}
+        for path in sorted(pending):
+            group = album_id or (Path(path).parent.resolve().as_posix() if album_name == "AUTO" else album_name)
+            groups.setdefault(group, []).append(path)
+
+        progress = self._album_progress()
+        context = (show_progress and Live(progress)) or nullcontext()
+        with context:
+            for group, paths in groups.items():
+                name = Path(group).name if album_name == "AUTO" else album_name
+                task = progress.add_task(f"[bold yellow]Adding items to album[/bold yellow] [cyan]{album_id or name}[/cyan]:", total=len(paths))
+                for i in range(0, len(paths), ALBUM_BATCH_SIZE):
+                    batch = paths[i : i + ALBUM_BATCH_SIZE]
+                    keys = [pending[path] for path in batch]
+                    if album_id:
+                        self.api.add_media_to_album(album_media_key=album_id, media_keys=keys)
+                        journal.mark_in_album(batch, group, album_id)
+                    else:
+                        albums = journal.albums(group)
+                        if albums and albums[-1][1] + len(batch) <= ALBUM_ITEM_LIMIT:
+                            self.api.add_media_to_album(album_media_key=albums[-1][0], media_keys=keys)
+                            journal.mark_in_album(batch, group, albums[-1][0])
+                        else:
+                            # The first album keeps the plain name; albums past the item limit get a number
+                            current_name = f"{name} {len(albums) + 1}" if albums else name
+                            album_key = self.api.create_album(album_name=current_name, media_keys=keys)
+                            journal.mark_in_album(batch, group, album_key, new_album=True)
+                    progress.update(task, advance=len(batch))
+        journal.update_album_done()
 
     def dry_run(
         self,

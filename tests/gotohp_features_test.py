@@ -28,6 +28,7 @@ def make_client(test_dir: Path) -> Client:
     client.api = MagicMock()
     client.api.find_remote_media_by_hash.return_value = None
     client.api.get_upload_token.return_value = "token"
+    client.api.create_album.return_value = "album_key"
     client.api.upload_file.side_effect = lambda file, upload_token: file.read() and {"ok": True}
     return client
 
@@ -56,6 +57,13 @@ class TestHashCache(unittest.TestCase):
         cache.put(self.file, b"x" * 20)
         self.file.write_bytes(b"hello, changed")
         self.assertIsNone(cache.get(self.file))
+
+    def test_malformed_entries_are_misses(self):
+        cache_path = self.test_dir / "cache.json"
+        key = str(self.file.resolve())
+        for entry in (5, {"size": 5, "mtime": self.file.stat().st_mtime_ns, "sha1": 7}, {"size": 5, "mtime": self.file.stat().st_mtime_ns, "sha1": "abc"}):
+            cache_path.write_text(json.dumps({key: entry}))
+            self.assertIsNone(HashCache(cache_path).get(self.file))
 
     def test_corrupt_cache_file_is_ignored(self):
         cache_path = self.test_dir / "cache.json"
@@ -139,19 +147,34 @@ class TestUploadFeatures(unittest.TestCase):
 
         self.client.api.commit_upload.side_effect = commit
         self.client.api.create_album.return_value = "album_key"
-        with patch.object(self.client, "add_to_album") as add_to_album:
-            first = self.client.upload(self.media_dir, album_name="Trip")
-            add_to_album.assert_called_once()
+        first = self.client.upload(self.media_dir, album_name="Trip")
         self.assertEqual(len(first), 2)
+        self.client.api.create_album.assert_called_once()
         self.assertEqual(self.client.pending_upload(), {"pending": 0, "done": 2, "skipped": 0, "failed": 1})
 
         self.client.api.commit_upload.side_effect = lambda **kwargs: f"key_{kwargs['file_name']}"
         self.client.api.upload_file.reset_mock()
-        with patch.object(self.client, "add_to_album") as add_to_album:
-            resumed = self.client.resume_upload()
+        resumed = self.client.resume_upload()
         self.assertEqual(self.client.api.upload_file.call_count, 1)
         self.assertEqual(len(resumed), 3)
-        add_to_album.assert_not_called()  # the album step already finished in the first run
+        # The recovered file joins the album created by the first run
+        self.client.api.create_album.assert_called_once()
+        self.client.api.add_media_to_album.assert_called_once_with(album_media_key="album_key", media_keys=[f"key_{failing}"])
+        self.assertFalse(self.client.journal_path.exists())
+
+    def test_resume_reuses_album_after_failed_batch(self):
+        self.client.api.create_album.return_value = "album_key"
+        self.client.api.add_media_to_album.side_effect = requests.HTTPError("500 Server Error")
+        with patch("gpmc.client.ALBUM_BATCH_SIZE", 2), self.assertRaises(requests.HTTPError):
+            self.client.upload(self.media_dir, album_name="Trip")
+        self.assertIsNotNone(self.client.pending_upload())
+
+        self.client.api.add_media_to_album.side_effect = None
+        with patch("gpmc.client.ALBUM_BATCH_SIZE", 2):
+            self.client.resume_upload()
+        self.client.api.create_album.assert_called_once()
+        self.assertEqual(self.client.api.add_media_to_album.call_args.kwargs["album_media_key"], "album_key")
+        self.assertEqual(len(self.client.api.add_media_to_album.call_args.kwargs["media_keys"]), 1)
         self.assertFalse(self.client.journal_path.exists())
 
     def test_resume_runs_unfinished_album_step(self):
@@ -159,12 +182,54 @@ class TestUploadFeatures(unittest.TestCase):
         journal = UploadJournal.create(self.client.journal_path, items, {"album_id": "album_1"})
         journal.mark(self.files[0], "done", media_key="key_0")
         journal.save(force=True)
-        with patch.object(self.client, "add_to_existing_album") as add:
-            result = self.client.resume_upload()
+        result = self.client.resume_upload()
         self.assertEqual(len(result), 3)
-        add.assert_called_once()
-        self.assertEqual(sorted(add.call_args.args[0]), sorted(result.values()))
+        added = [key for call in self.client.api.add_media_to_album.call_args_list for key in call.kwargs["media_keys"]]
+        self.assertEqual(sorted(added), sorted(result.values()))
         self.assertFalse(self.client.journal_path.exists())
+
+    def test_album_step_completes_when_every_file_is_skipped(self):
+        with patch.object(self.client, "update_cache"), patch("gpmc.client.Storage") as storage:
+            storage.return_value.__enter__.return_value.conn.execute.return_value.fetchall.return_value = [(p.name,) for p in self.files]
+            result = self.client.upload(self.media_dir, album_name="Trip", skip_existing_filenames=True)
+        self.assertEqual(result, {})
+        self.assertIsNone(self.client.pending_upload())
+
+    def test_resume_keeps_network_wait_of_original_run(self):
+        self.client.api.commit_upload.side_effect = requests.HTTPError("500 Server Error")
+        self.client.upload(self.files[0], network_wait=0)
+        self.client.api.commit_upload.side_effect = None
+        with patch.object(self.client, "_run_upload", return_value={}) as run:
+            self.client.resume_upload()
+        self.assertEqual(run.call_args.kwargs["network_wait"], 0)
+
+    def test_media_key_is_saved_before_deleting_from_host(self):
+        def unlink_checks_journal(path_self, *args, **kwargs):
+            if path_self != self.files[0]:
+                return
+            saved = json.loads(self.client.journal_path.read_text())
+            self.assertEqual(saved["items"][self.files[0].absolute().as_posix()]["media_key"], "key_image0.jpg")
+
+        with patch("pathlib.Path.unlink", autospec=True, side_effect=unlink_checks_journal) as unlink:
+            self.client.upload(self.files[0], delete_from_host=True, album_name="Trip")
+        self.assertIn(self.files[0], [call.args[0] for call in unlink.call_args_list])
+
+    def test_file_changed_while_hashing_is_not_cached(self):
+        from gpmc.hash_handler import calculate_sha1_hash as real_calc
+
+        calls = {"n": 0}
+
+        def calc_then_modify(file_path, *args, **kwargs):
+            result = real_calc(file_path, *args, **kwargs)
+            calls["n"] += 1
+            if calls["n"] == 1:
+                file_path.write_bytes(b"modified during hashing, longer")
+            return result
+
+        with patch("gpmc.client.calculate_sha1_hash", side_effect=calc_then_modify):
+            self.client.upload(self.files[0])
+        self.assertEqual(calls["n"], 2)
+        self.assertEqual(self.client.hash_cache.get(self.files[0]), hashlib.sha1(b"modified during hashing, longer").digest())
 
     def test_journal_write_failure_is_reported(self):
         with patch("pathlib.Path.write_text", side_effect=OSError("disk full")), self.assertLogs(self.client.logger, "WARNING") as logs:
@@ -235,6 +300,7 @@ class TestStats(unittest.TestCase):
             self.assertEqual(totals["uploaded_bytes"], 2000)
             self.assertEqual(totals["failed"], 2)
             self.assertIn("Files uploaded", UploadStatsStore.describe(totals))
+            self.assertEqual(run.as_dict()["uploaded_bytes"], 1000)
         finally:
             shutil.rmtree(test_dir)
 
