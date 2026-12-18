@@ -266,6 +266,15 @@ class Storage:
         )
         return cursor.fetchone() is not None
 
+    def search_filenames(self, query: str, limit: int = 50) -> list[tuple[str, str]]:
+        """Search remote_media by file_name substring, case-insensitive."""
+        escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        cursor = self.conn.execute(
+            "SELECT file_name, media_key FROM remote_media WHERE file_name LIKE ? ESCAPE '\\' ORDER BY file_name LIMIT ?",
+            (f"%{escaped}%", limit),
+        )
+        return [(row[0], row[1]) for row in cursor.fetchall()]
+
     def close(self) -> None:
         """Close the database connection."""
         self.conn.close()

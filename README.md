@@ -14,6 +14,7 @@ Google Photos Mobile Client based on the reverse-engineered mobile API. “Mobil
 - Use as a CLI tool or Python library.
 - Skips files already present in your account (based on hash check).
 - Optional filename-based duplicate check (`--skip-existing-filenames`) to prevent re-uploading files with modified EXIF metadata if the filename already exists in the destination.
+- Sync remote media filenames into the local sqlite cache (`--sync-cache`) and search them (`--search`).
 - Upload individual files or entire directories, with optional recursive scanning.
 - Album creation based on directory structure or custom album name.
 - Real-time progress tracking.
@@ -58,6 +59,15 @@ print(output)
 gpmc "/path/to/media_file.jpg" --progress --auth_data "androidId=216e583113f43c75&app=com.google.android.app..."
 ```
 
+Sync the local cache and search remote filenames:
+
+```bash
+gpmc --sync-cache --auth_data "androidId=216e583113f43c75&app=com.google.android.app..."
+gpmc --search "IMG_" --auth_data "androidId=216e583113f43c75&app=com.google.android.app..."
+```
+
+Each search result prints as `file_name<TAB>media_key`. Use `--search-limit` to change the maximum number of results (default: 50).
+
 For programmatic consumers, `--json-progress` writes one versioned JSON object per line (NDJSON) to stderr while keeping the final result on stdout:
 
 ```bash
@@ -72,13 +82,13 @@ Each event has a stable discriminator and version, for example:
 
 ```text
 usage: gpmc [-h] [--auth_data AUTH_DATA] [--album ALBUM | --album-id ALBUM_ID] [--proxy PROXY] [--progress] [--recursive] [--threads THREADS] [--force-upload] [--delete-from-host] [--use-quota] [--saver] [--timeout TIMEOUT]
-            [--log-level {DEBUG,INFO,WARNING,ERROR,CRITICAL}] [--filter FILTER] [--exclude] [--regex] [--ignore-case] [--match-path]
-            path
+            [--skip-existing-filenames] [--sync-cache] [--search SEARCH] [--search-limit SEARCH_LIMIT] [--log-level {DEBUG,INFO,WARNING,ERROR,CRITICAL}] [--filter FILTER] [--exclude] [--regex] [--ignore-case] [--match-path]
+            [path]
 
 Google Photos mobile client.
 
 positional arguments:
-  path                  Path to the file or directory to upload.
+  path                  Path to the file or directory to upload. Optional when using --sync-cache or --search.
 
 options:
   -h, --help            show this help message and exit
@@ -103,6 +113,10 @@ options:
   --skip-existing-filenames
                         Synchronize local media cache and skip uploading files
                         with duplicate filenames.
+  --sync-cache          Fetch all remote media filenames into the local sqlite cache and exit (or continue with --search).
+  --search SEARCH       Search cached remote filenames (case-insensitive substring) and print file_name and media_key.
+  --search-limit SEARCH_LIMIT
+                        Maximum number of search results. Defaults to 50.
   --log-level {DEBUG,INFO,WARNING,ERROR,CRITICAL}
                         Set the logging level (default: INFO)
 

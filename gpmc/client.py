@@ -911,6 +911,11 @@ class Client:
             self.api.add_media_to_album(album_media_key=album_media_key, media_keys=batch)
             progress.update(task, advance=len(batch))
 
+    def search_cache(self, query: str, limit: int = 50) -> list[tuple[str, str]]:
+        """Search cached remote filenames. Returns (file_name, media_key) pairs."""
+        with Storage(self.db_path) as storage:
+            return storage.search_filenames(query, limit=limit)
+
     def update_cache(self, show_progress: bool = True, max_sync_cycles: int = 10):
         """
         Incrementally update local library cache.

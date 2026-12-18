@@ -10,7 +10,7 @@ from .client import Client
 
 def main():
     parser = argparse.ArgumentParser(description="Google Photos mobile client.", formatter_class=argparse.RawTextHelpFormatter)
-    parser.add_argument("path", type=str, help="Path to the file or directory to upload.")
+    parser.add_argument("path", type=str, nargs="?", help="Path to the file or directory to upload.")
     parser.add_argument("--auth_data", type=str, help="Google auth data for authentication. If not provided, `GP_AUTH_DATA` env variable will be used.")
     album_group = parser.add_mutually_exclusive_group()
     album_group.add_argument(
@@ -37,6 +37,9 @@ def main():
     parser.add_argument("--saver", action="store_true", help="Upload files in storage saver quality.")
     parser.add_argument("--timeout", type=int, default=30, help=f"Requests timeout, seconds. Defaults to {DEFAULT_TIMEOUT}.")
     parser.add_argument("--skip-existing-filenames", action="store_true", help="Synchronize cache and skip uploading files with duplicate filenames.")
+    parser.add_argument("--sync-cache", action="store_true", help="Fetch all remote media filenames into the local sqlite cache and exit (or continue with --search).")
+    parser.add_argument("--search", type=str, help="Search cached remote filenames (case-insensitive substring) and print file_name and media_key.")
+    parser.add_argument("--search-limit", type=int, default=50, help="Maximum number of search results. Defaults to 50.")
     parser.add_argument("--log-level", type=str, default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"], help="Set the logging level (default: INFO)")
 
     filter_group = parser.add_argument_group("File Filter Options")
@@ -57,12 +60,25 @@ def main():
     if (args.exclude or args.regex or args.ignore_case or args.match_path) and not args.filter:
         parser.error("--filter is required when using any of --exclude, --regex, --ignore-case, or --match-path")
 
+    if not args.path and not args.sync_cache and not args.search:
+        parser.error("path is required unless --sync-cache or --search is used")
+    if args.path and (args.sync_cache or args.search):
+        parser.error("path cannot be combined with --sync-cache or --search")
+
     client = Client(
         auth_data=args.auth_data,
         timeout=args.timeout,
         log_level=args.log_level,
         proxy=args.proxy,
     )
+    if args.sync_cache:
+        client.update_cache(show_progress=args.progress)
+        if not args.search:
+            return
+    if args.search:
+        for file_name, media_key in client.search_cache(args.search, limit=args.search_limit):
+            print(f"{file_name}\t{media_key}")
+        return
     output = client.upload(
         target=args.path,
         album_name=args.album,
