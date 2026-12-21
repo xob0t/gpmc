@@ -4,7 +4,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+from gpmc import Client
 from gpmc.auth import AuthResolutionError, CredentialStore, resolve_auth_data
+from gpmc.auth.credentials import ParsedCredential
 
 
 def auth_data(email="person@example.com", token="master-token"):
@@ -86,6 +88,23 @@ class AuthResolverTest(unittest.TestCase):
             )
         self.assertEqual(resolved.email, "two@example.com")
         self.assertIn("two@example.com", output.getvalue())
+
+    def test_client_uses_non_interactive_resolver_and_email_cache(self):
+        value = auth_data("client@example.com")
+        resolved = ParsedCredential(value, "client@example.com", "en_US")
+        with (
+            patch("gpmc.client.resolve_auth_data", return_value=resolved) as resolver,
+            patch("gpmc.client.Api") as api,
+            patch.object(Client, "_add_raw_mimetypes"),
+            patch("pathlib.Path.home", return_value=Path(self.temporary.name)),
+        ):
+            client = Client(account="client@example.com")
+
+        resolver.assert_called_once_with(
+            auth_data="", auth_file="", account="client@example.com", interactive=False
+        )
+        api.assert_called_once()
+        self.assertEqual(client.cache_dir, Path(self.temporary.name) / ".gpmc" / "client@example.com")
 
     def test_no_accounts_has_setup_guidance(self):
         with patch.dict("os.environ", {}, clear=True), self.assertRaisesRegex(AuthResolutionError, "gpmc auth"):

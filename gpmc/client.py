@@ -28,6 +28,7 @@ from rich.progress import (
 
 from . import utils
 from .api import DEFAULT_TIMEOUT, Api
+from .auth.resolver import resolve_auth_data
 from .db import Storage
 from .db_update_parser import parse_db_update
 from .exceptions import SyncCycleError
@@ -99,7 +100,17 @@ class _ProgressReader:
 class Client:
     """Google Photos Mobile Client based on the reverse-engineered mobile API."""
 
-    def __init__(self, auth_data: str = "", proxy: str = "", language: str = "", timeout: int = DEFAULT_TIMEOUT, log_level: LogLevel = "INFO") -> None:
+    def __init__(
+        self,
+        auth_data: str = "",
+        proxy: str = "",
+        language: str = "",
+        timeout: int = DEFAULT_TIMEOUT,
+        log_level: LogLevel = "INFO",
+        *,
+        auth_file: str = "",
+        account: str = "",
+    ) -> None:
         """
         Google Photos Mobile Client based on the reverse-engineered mobile API.
 
@@ -111,6 +122,8 @@ class Client:
             log_level: Logging level to use. Must be one of "INFO", "DEBUG", "WARNING",
                       "ERROR", or "CRITICAL". Defaults to "INFO".
             timeout: Requests timeout, seconds. Defaults to DEFAULT_TIMEOUT.
+            auth_file: Path to a file containing complete auth data.
+            account: Email address of a managed stored account.
 
         Raises:
             ValueError: If no auth_data is provided and GP_AUTH_DATA environment variable is not set.
@@ -120,7 +133,7 @@ class Client:
         self.valid_mimetypes = ["image/", "video/"]
         self._add_raw_mimetypes()
         self.timeout = timeout
-        self.auth_data = self._handle_auth_data(auth_data)
+        self.auth_data = self._handle_auth_data(auth_data, auth_file=auth_file, account=account)
         self.language = language or utils.parse_language(self.auth_data) or "en_US"
         email = utils.parse_email(self.auth_data)
         self.logger.info(f"User: {email}")
@@ -130,7 +143,9 @@ class Client:
         self.db_path = self.cache_dir / "storage.db"
         self._log_lock = Lock()
 
-    def _handle_auth_data(self, auth_data: str | None) -> str:
+    def _handle_auth_data(
+        self, auth_data: str | None, *, auth_file: str = "", account: str = ""
+    ) -> str:
         """
         Validate and return authentication data.
 
@@ -143,14 +158,13 @@ class Client:
         Raises:
             ValueError: If no auth_data is provided and GP_AUTH_DATA environment variable is not set.
         """
-        if auth_data:
-            return auth_data
-
-        env_auth = os.getenv("GP_AUTH_DATA")
-        if env_auth is not None:
-            return env_auth
-
-        raise ValueError("`GP_AUTH_DATA` environment variable not set. Create it or provide `auth_data` as an argument.")
+        credential = resolve_auth_data(
+            auth_data=auth_data or "",
+            auth_file=auth_file,
+            account=account,
+            interactive=False,
+        )
+        return credential.auth_data
 
     def _log_failed_or_skipped(self, filepath: str, status: str, reason: str) -> None:
         """Log a failed or skipped file to the dedicated log."""
