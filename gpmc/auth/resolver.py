@@ -69,8 +69,8 @@ def resolve_auth_data(
         return parse_credential(auth_data)
     if auth_file:
         return parse_credential(_read_auth_file(auth_file))
-    if env_auth_data := os.getenv("GP_AUTH_DATA"):
-        return parse_credential(env_auth_data)
+    if "GP_AUTH_DATA" in os.environ:
+        return parse_credential(os.environ["GP_AUTH_DATA"])
 
     credential_store = store or CredentialStore()
     try:

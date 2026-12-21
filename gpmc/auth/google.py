@@ -105,6 +105,7 @@ def exchange_oauth_token(
     }
     client = session or requests.Session()
     owned_session = session is None
+    response: requests.Response | None = None
     try:
         if proxy:
             client.proxies = {"http": proxy, "https": proxy}
@@ -127,6 +128,8 @@ def exchange_oauth_token(
     except requests.RequestException as exc:
         raise GoogleAuthError("contact Google authentication") from exc
     finally:
+        if response is not None:
+            response.close()
         if owned_session:
             client.close()
 

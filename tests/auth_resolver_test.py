@@ -50,6 +50,11 @@ class AuthResolverTest(unittest.TestCase):
             resolved = resolve_auth_data(auth_file=str(path), store=self.store)
         self.assertEqual(resolved.email, "file@example.com")
 
+    def test_empty_environment_value_does_not_fall_through(self):
+        self.store.save(auth_data("stored@example.com"))
+        with patch.dict("os.environ", {"GP_AUTH_DATA": ""}, clear=True), self.assertRaises(ValueError):
+            resolve_auth_data(store=self.store)
+
     def test_environment_precedes_stored_accounts(self):
         self.store.save(auth_data("stored@example.com"))
         with patch.dict("os.environ", {"GP_AUTH_DATA": auth_data("env@example.com")}):
