@@ -10,8 +10,12 @@ from .google import (
     normalize_oauth_token,
     oauth_token_to_auth_data,
 )
+from .storage import CredentialStore, CredentialStoreError, StoredAccount
 
 __all__ = [
+    "CredentialStore",
+    "CredentialStoreError",
+    "StoredAccount",
     "GoogleAuthError",
     "GoogleAuthExchange",
     "ParsedCredential",
