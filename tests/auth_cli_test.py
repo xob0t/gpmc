@@ -73,6 +73,23 @@ class AuthCliTest(unittest.TestCase):
             self.assertEqual(main(["data"]), 0)
         self.assertEqual(self.store.get("piped@example.com").email, "piped@example.com")
 
+    def test_chrome_login_converts_and_stores_cookie_without_printing_it(self):
+        output = io.StringIO()
+        with (
+            patch(
+                "gpmc.auth.cli.obtain_oauth_token_native_chrome",
+                return_value="browser-cookie",
+            ) as browser,
+            patch("gpmc.auth.cli.oauth_token_to_auth_data", return_value=auth_data("chrome@example.com")),
+            patch.object(sys, "stdout", output),
+        ):
+            self.assertEqual(main(["chrome", "--chrome-timeout", "5"]), 0)
+        browser.assert_called_once_with(
+            chrome_path=None, proxy="", timeout=5.0, status=sys.stderr
+        )
+        self.assertNotIn("browser-cookie", output.getvalue())
+        self.assertEqual(self.store.get("chrome@example.com").email, "chrome@example.com")
+
     def test_token_accepts_file_and_stores_generated_auth_data(self):
         path = Path(self.temporary.name) / "oauth.txt"
         path.write_text("cookie-value", encoding="utf-8")

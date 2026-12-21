@@ -7,6 +7,7 @@ from typing import TextIO
 
 from .credentials import CredentialError
 from .google import GoogleAuthError, oauth_token_to_auth_data
+from .native_chrome import NativeChromeError, obtain_oauth_token_native_chrome
 from .storage import CredentialStore, CredentialStoreError
 
 EMBEDDED_SETUP_URL = "https://accounts.google.com/EmbeddedSetup"
@@ -89,8 +90,9 @@ def _interactive_menu(parser: argparse.ArgumentParser) -> int | None:
 GPMC authentication
 ===================
 
-  1. Show manual OAuth-cookie instructions
-  2. List stored accounts
+  1. Open installed Google Chrome and sign in     [recommended]
+  2. Show manual OAuth-cookie instructions
+  3. List stored accounts
   q. Quit
 """.strip()
     )
@@ -100,13 +102,15 @@ GPMC authentication
         except (EOFError, KeyboardInterrupt):
             return 0
         if choice in {"", "1"}:
+            return _chrome_login(proxy="", chrome_path=None, timeout=300.0)
+        if choice == "2":
             print_manual_instructions()
             return 0
-        if choice == "2":
+        if choice == "3":
             return _list_accounts()
         if choice in {"q", "quit"}:
             return 0
-        print("Please enter 1, 2, or q.")
+        print("Please enter 1, 2, 3, or q.")
 
 
 def _store_auth_data(auth_data: str) -> int:
@@ -117,6 +121,21 @@ def _store_auth_data(auth_data: str) -> int:
         return 1
     print(f"Stored credentials for {account.email}")
     return 0
+
+
+def _chrome_login(*, proxy: str, chrome_path: str | None, timeout: float) -> int:
+    try:
+        token = obtain_oauth_token_native_chrome(
+            chrome_path=chrome_path,
+            proxy=proxy,
+            timeout=timeout,
+            status=sys.stderr,
+        )
+        auth_data = oauth_token_to_auth_data(token, proxy=proxy)
+    except (NativeChromeError, GoogleAuthError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return _store_auth_data(auth_data)
 
 
 def _token_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
@@ -166,6 +185,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     commands = parser.add_subparsers(dest="command")
 
+    chrome = commands.add_parser("chrome", help="open installed Chrome and sign in")
+    chrome.add_argument("--chrome-path", help="path to the installed Google Chrome executable")
+    chrome.add_argument("--chrome-timeout", type=float, default=300.0, metavar="SECONDS")
+    chrome.add_argument("--proxy", default="", help="HTTP/HTTPS proxy URL")
+
     token = commands.add_parser("token", help="exchange an Embedded Setup OAuth cookie")
     token.add_argument("value", nargs="?", help="oauth_token value, or - for stdin")
     token.add_argument("--file", help="read oauth_token from a file")
@@ -191,6 +215,12 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(arguments)
     if args.command is None:
         return _interactive_menu(parser) or 0
+    if args.command == "chrome":
+        return _chrome_login(
+            proxy=args.proxy,
+            chrome_path=args.chrome_path,
+            timeout=args.chrome_timeout,
+        )
     if args.command == "manual":
         print_manual_instructions()
         return 0
