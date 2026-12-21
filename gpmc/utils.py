@@ -1,5 +1,6 @@
 import logging
 import struct
+from urllib.parse import parse_qsl
 
 from rich.logging import RichHandler
 
@@ -48,17 +49,13 @@ def fixed32_to_float(n: int) -> float:
 
 
 def parse_email(s: str) -> str:
-    """Parse email from auth_data"""
-    for line in s.split("&"):
-        if "Email" in line:
-            value = line.split("=")[1]
-            return value.replace("%40", "@")
+    """Parse the email from auth_data without splitting token values."""
+    values = dict(parse_qsl(s, keep_blank_values=True))
+    if email := values.get("Email"):
+        return email
     raise ValueError("No email value in auth_data")
 
 
 def parse_language(s: str) -> str:
-    """Safely parse language from auth_data"""
-    for line in s.split("&"):
-        if "lang" in line:
-            return line.split("=")[1]
-    return ""
+    """Safely parse language from auth_data."""
+    return dict(parse_qsl(s, keep_blank_values=True)).get("lang", "")
