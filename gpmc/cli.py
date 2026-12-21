@@ -5,6 +5,7 @@ import threading
 from pprint import pp
 
 from .api import DEFAULT_TIMEOUT
+from .auth.resolver import AuthResolutionError, resolve_auth_data
 from .client import Client
 
 
@@ -17,7 +18,9 @@ def main(argv=None):
 
     parser = argparse.ArgumentParser(description="Google Photos mobile client.", formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("path", type=str, help="Path to the file or directory to upload.")
-    parser.add_argument("--auth_data", type=str, help="Google auth data for authentication. If not provided, `GP_AUTH_DATA` env variable will be used.")
+    parser.add_argument("--auth_data", type=str, help="Google auth data for authentication. Takes precedence over stored accounts.")
+    parser.add_argument("--auth-file", type=str, help="Read Google auth data from a file.")
+    parser.add_argument("--account", type=str, help="Use a managed account by email.")
     album_group = parser.add_mutually_exclusive_group()
     album_group.add_argument(
         "--album",
@@ -63,8 +66,18 @@ def main(argv=None):
     if (args.exclude or args.regex or args.ignore_case or args.match_path) and not args.filter:
         parser.error("--filter is required when using any of --exclude, --regex, --ignore-case, or --match-path")
 
+    try:
+        resolved = resolve_auth_data(
+            auth_data=args.auth_data or "",
+            auth_file=args.auth_file or "",
+            account=args.account or "",
+            interactive=sys.stdin.isatty(),
+        )
+    except (AuthResolutionError, ValueError) as exc:
+        parser.error(str(exc))
+
     client = Client(
-        auth_data=args.auth_data,
+        auth_data=resolved.auth_data,
         timeout=args.timeout,
         log_level=args.log_level,
         proxy=args.proxy,

@@ -7,6 +7,7 @@ from unittest.mock import patch
 
 from gpmc.auth import CredentialStore
 from gpmc.auth.cli import main
+from gpmc.auth.credentials import ParsedCredential
 from gpmc.cli import main as root_main
 
 
@@ -40,6 +41,45 @@ class AuthCliTest(unittest.TestCase):
     def tearDown(self):
         self.store_patch.stop()
         self.temporary.cleanup()
+
+    def test_upload_resolves_account_before_constructing_client(self):
+        value = auth_data("upload@example.com")
+        resolved = ParsedCredential(value, "upload@example.com", "en_US")
+        stdin = io.StringIO()
+        stdin.isatty = lambda: False
+        with (
+            patch("gpmc.cli.resolve_auth_data", return_value=resolved) as resolver,
+            patch("gpmc.cli.Client") as client_type,
+            patch.object(sys, "stdin", stdin),
+            patch.object(sys, "stdout", io.StringIO()),
+        ):
+            client_type.return_value.upload.return_value = {}
+            self.assertIsNone(root_main(["media.jpg", "--account", "upload@example.com"]))
+
+        resolver.assert_called_once_with(
+            auth_data="",
+            auth_file="",
+            account="upload@example.com",
+            interactive=False,
+        )
+        self.assertEqual(client_type.call_args.kwargs["auth_data"], value)
+
+    def test_upload_resolves_auth_file(self):
+        value = auth_data("file@example.com")
+        resolved = ParsedCredential(value, "file@example.com", "en_US")
+        stdin = io.StringIO()
+        stdin.isatty = lambda: True
+        with (
+            patch("gpmc.cli.resolve_auth_data", return_value=resolved) as resolver,
+            patch("gpmc.cli.Client") as client_type,
+            patch.object(sys, "stdin", stdin),
+            patch.object(sys, "stdout", io.StringIO()),
+        ):
+            client_type.return_value.upload.return_value = {}
+            root_main(["media.jpg", "--auth-file", "auth.txt"])
+        resolver.assert_called_once_with(
+            auth_data="", auth_file="auth.txt", account="", interactive=True
+        )
 
     def test_root_cli_dispatches_auth_command(self):
         with patch("gpmc.auth.cli.main", return_value=17) as auth_main:
