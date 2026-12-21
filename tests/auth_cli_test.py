@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from gpmc.auth import CredentialStore
+from gpmc.auth import CredentialStore, CredentialStoreError
 from gpmc.auth.cli import main
 from gpmc.auth.credentials import ParsedCredential
 from gpmc.cli import main as root_main
@@ -37,8 +37,16 @@ class AuthCliTest(unittest.TestCase):
         self.store = CredentialStore(home=Path(self.temporary.name))
         self.store_patch = patch("gpmc.auth.cli.CredentialStore", return_value=self.store)
         self.store_patch.start()
+        self.verify_patch = patch(
+            "gpmc.auth.cli.verify_auth_data",
+            side_effect=lambda value, **kwargs: __import__(
+                "gpmc.auth.credentials", fromlist=["parse_credential"]
+            ).parse_credential(value),
+        )
+        self.verify_patch.start()
 
     def tearDown(self):
+        self.verify_patch.stop()
         self.store_patch.stop()
         self.temporary.cleanup()
 
@@ -146,6 +154,23 @@ class AuthCliTest(unittest.TestCase):
             main(["token", "direct", "--file", str(path)])
         with self.assertRaises(SystemExit):
             main(["data", "direct", "--file", str(path)])
+
+    def test_failed_verification_never_saves_credential(self):
+        from gpmc.auth.verification import CredentialVerificationError
+
+        self.verify_patch.stop()
+        with (
+            patch(
+                "gpmc.auth.cli.verify_auth_data",
+                side_effect=CredentialVerificationError("Google rejected the credential"),
+            ),
+            patch.object(self.store, "save") as save,
+        ):
+            self.assertEqual(main(["data", auth_data("invalid@example.com")]), 1)
+        save.assert_not_called()
+        with self.assertRaises(CredentialStoreError):
+            self.store.get("invalid@example.com")
+        self.verify_patch.start()
 
     def test_list_and_remove_do_not_print_credentials(self):
         self.store.save(auth_data("one@example.com"))

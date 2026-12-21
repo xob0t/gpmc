@@ -37,6 +37,10 @@ class Api:
         self.auth_data = auth_data.strip()
         self.auth_response_cache: dict[str, str] = {"Expiry": "0", "Auth": ""}
 
+    def verify_auth_data(self) -> dict[str, str]:
+        """Perform one authentication request without retaining the response."""
+        return self._get_auth_token()
+
     @property
     def bearer_token(self) -> str:
         """Property that automatically checks and renews the auth token if expired."""

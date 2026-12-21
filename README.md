@@ -179,13 +179,17 @@ If you already have complete GPMC `auth_data`, store it with:
 
 ```bash
 gpmc auth data '<androidId=...&...&Token=...>'
+gpmc auth data '<androidId=...&...&Token=...>' --proxy http://host:port
 gpmc auth data --file auth-data.txt
 gpmc auth data < auth-data.txt
 gpmc auth data - < auth-data.txt
 ```
 
-Input supplied directly and with `--file` cannot be combined. Managed credentials
-cannot be written to a caller-selected output path.
+Input supplied directly and with `--file` cannot be combined. Before any
+credential is stored, GPMC uses it to request a short-lived Google bearer token.
+Malformed, rejected, expired, or unverifiable credentials are not persisted, and
+an invalid replacement leaves the existing account credential unchanged. Managed
+credentials cannot be written to a caller-selected output path.
 
 ### Multiple accounts
 

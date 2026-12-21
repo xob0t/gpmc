@@ -17,11 +17,13 @@ from .native_chrome import (
 )
 from .resolver import AuthResolutionError, resolve_auth_data
 from .storage import CredentialStore, CredentialStoreError, StoredAccount
+from .verification import CredentialVerificationError, verify_auth_data
 
 __all__ = [
     "AuthResolutionError",
     "CredentialStore",
     "CredentialStoreError",
+    "CredentialVerificationError",
     "StoredAccount",
     "GoogleAuthError",
     "NativeChromeError",
@@ -36,4 +38,5 @@ __all__ = [
     "obtain_oauth_token_native_chrome",
     "parse_credential",
     "resolve_auth_data",
+    "verify_auth_data",
 ]

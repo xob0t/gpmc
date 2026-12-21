@@ -9,6 +9,7 @@ from .credentials import CredentialError
 from .google import GoogleAuthError, oauth_token_to_auth_data
 from .native_chrome import NativeChromeError, obtain_oauth_token_native_chrome
 from .storage import CredentialStore, CredentialStoreError
+from .verification import CredentialVerificationError, verify_auth_data
 
 EMBEDDED_SETUP_URL = "https://accounts.google.com/EmbeddedSetup"
 
@@ -113,13 +114,14 @@ GPMC authentication
         print("Please enter 1, 2, 3, or q.")
 
 
-def _store_auth_data(auth_data: str) -> int:
+def _store_auth_data(auth_data: str, *, proxy: str = "") -> int:
     try:
-        account = CredentialStore().save(auth_data)
-    except (CredentialError, CredentialStoreError) as exc:
+        verified = verify_auth_data(auth_data, proxy=proxy)
+        account = CredentialStore().save(verified.auth_data)
+    except (CredentialError, CredentialVerificationError, CredentialStoreError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    print(f"Stored credentials for {account.email}")
+    print(f"Verified and stored credentials for {account.email}")
     return 0
 
 
@@ -135,7 +137,7 @@ def _chrome_login(*, proxy: str, chrome_path: str | None, timeout: float) -> int
     except (NativeChromeError, GoogleAuthError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    return _store_auth_data(auth_data)
+    return _store_auth_data(auth_data, proxy=proxy)
 
 
 def _token_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
@@ -145,12 +147,12 @@ def _token_command(args: argparse.Namespace, parser: argparse.ArgumentParser) ->
     except GoogleAuthError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    return _store_auth_data(auth_data)
+    return _store_auth_data(auth_data, proxy=args.proxy)
 
 
 def _data_command(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     auth_data = _read_value(parser, args.value, args.file, "auth_data")
-    return _store_auth_data(auth_data)
+    return _store_auth_data(auth_data, proxy=args.proxy)
 
 
 def _list_accounts() -> int:
@@ -199,6 +201,7 @@ def build_parser() -> argparse.ArgumentParser:
     data = commands.add_parser("data", help="store existing GPMC auth_data")
     data.add_argument("value", nargs="?", help="auth_data value, or - for stdin")
     data.add_argument("--file", help="read auth_data from a file")
+    data.add_argument("--proxy", default="", help="HTTP/HTTPS proxy URL used for verification")
     data.set_defaults(handler=_data_command)
 
     commands.add_parser("manual", help="show manual browser-cookie instructions")
