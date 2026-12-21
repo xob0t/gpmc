@@ -32,7 +32,7 @@ pip install --upgrade gpmc
 ## Example Usage
 
 > [!NOTE]
-> If auth_data is omitted, `GP_AUTH_DATA` env variable will be used
+> GPMC resolves authentication from explicit `auth_data`, an `--auth-file`, `GP_AUTH_DATA`, a named managed account, or the only stored account. Run `gpmc auth` once to add an account before normal uploads.
 
 ### Python Client
 
@@ -43,7 +43,13 @@ path = "/path/to/media_file.jpg" # file or dir path
 auth_data = "androidId=216e583113f43c75&app=com.google.android.app..."
 
 
+# Existing explicit credentials continue to work.
 client = Client(auth_data=auth_data)
+
+# After `gpmc auth`, omit credentials to use the only stored account,
+# or select one when several accounts are stored.
+client = Client()
+work_client = Client(account="work@example.com")
 output = client.upload(target=path, show_progress=True)
 
 print(output)
@@ -55,7 +61,18 @@ print(output)
 ### CLI
 
 ```bash
-gpmc "/path/to/media_file.jpg" --progress --auth_data "androidId=216e583113f43c75&app=com.google.android.app..."
+# Add an account once, using installed Chrome or manual cookie instructions.
+gpmc auth
+
+# Then upload without passing credentials.
+gpmc "/path/to/media_file.jpg" --progress
+
+# Select explicitly when several accounts are stored.
+gpmc "/path/to/media_file.jpg" --account work@example.com
+
+# Existing explicit credentials continue to work.
+gpmc "/path/to/media_file.jpg" --auth-file ./auth-data.txt
+gpmc "/path/to/media_file.jpg" --auth_data "androidId=216e583113f43c75&app=com.google.android.app..."
 ```
 
 For programmatic consumers, `--json-progress` writes one versioned JSON object per line (NDJSON) to stderr while keeping the final result on stdout:
@@ -71,7 +88,7 @@ Each event has a stable discriminator and version, for example:
 ```
 
 ```text
-usage: gpmc [-h] [--auth_data AUTH_DATA] [--album ALBUM | --album-id ALBUM_ID] [--proxy PROXY] [--progress] [--recursive] [--threads THREADS] [--force-upload] [--delete-from-host] [--use-quota] [--saver] [--timeout TIMEOUT]
+usage: gpmc [-h] [--auth_data AUTH_DATA] [--auth-file AUTH_FILE] [--account ACCOUNT] [--album ALBUM | --album-id ALBUM_ID] [--proxy PROXY] [--progress] [--recursive] [--threads THREADS] [--force-upload] [--delete-from-host] [--use-quota] [--saver] [--timeout TIMEOUT]
             [--log-level {DEBUG,INFO,WARNING,ERROR,CRITICAL}] [--filter FILTER] [--exclude] [--regex] [--ignore-case] [--match-path]
             path
 
@@ -83,7 +100,10 @@ positional arguments:
 options:
   -h, --help            show this help message and exit
   --auth_data AUTH_DATA
-                        Google auth data for authentication. If not provided, `GP_AUTH_DATA` env variable will be used.
+                        Google auth data for authentication. Takes precedence over stored accounts.
+  --auth-file AUTH_FILE
+                        Read Google auth data from a file.
+  --account ACCOUNT     Use a managed account by email.
   --album ALBUM         Add uploaded media to an album with given name. If set to 'AUTO', albums will be created based on the immediate parent directory of each file.
                         Example for using 'AUTO':
                         When uploading '/foo':
@@ -115,11 +135,89 @@ File Filter Options:
   --match-path          Check for matches in the path, not just the filename.
 ```
 
-## auth_data? Where Do I Get Mine?
+## Authentication and accounts
 
-You only need to do this once.
+You only need to authenticate an account once. GPMC stores managed credentials in
+`~/.gpmc/accounts` with private permissions where supported; it never prints the
+credential.
 
-### Option 1 - ReVanced. No root required
+### Recommended - installed Chrome
+
+```bash
+gpmc auth chrome
+```
+
+GPMC opens the installed Google Chrome executable with a temporary profile. Sign
+in and accept Embedded Setup manually. GPMC reads the `oauth_token` cookie from
+Chrome's localhost-only DevTools endpoint, exchanges it, and stores the resulting
+GPMC credential. Chrome and the temporary profile are closed when finished.
+
+Use an explicit browser path or timeout if needed:
+
+```bash
+gpmc auth chrome --chrome-path /path/to/chrome --chrome-timeout 300
+```
+
+### Recommended fallback - manual cookie
+
+```bash
+gpmc auth manual
+```
+
+Open `https://accounts.google.com/EmbeddedSetup` in a regular browser, sign in,
+accept setup, and copy only the Value of the `oauth_token` cookie from developer
+tools. Convert it from any of these input forms:
+
+```bash
+gpmc auth token '<oauth_token value>'
+gpmc auth token --file oauth-token.txt
+gpmc auth token < oauth-token.txt
+gpmc auth token - < oauth-token.txt
+```
+
+If you already have complete GPMC `auth_data`, store it with:
+
+```bash
+gpmc auth data '<androidId=...&...&Token=...>'
+gpmc auth data --file auth-data.txt
+gpmc auth data < auth-data.txt
+gpmc auth data - < auth-data.txt
+```
+
+Input supplied directly and with `--file` cannot be combined. Managed credentials
+cannot be written to a caller-selected output path.
+
+### Multiple accounts
+
+```bash
+gpmc auth list
+gpmc auth remove work@example.com
+```
+
+There is no default or selected account. With one stored account, uploads use it
+automatically. With multiple accounts, an interactive terminal asks which account
+to use. Scripts and other non-interactive processes must select one explicitly:
+
+```bash
+gpmc /path/to/media --account personal@example.com
+```
+
+Python users can do the same with `Client(account="personal@example.com")`.
+`Client()` never prompts and requires `account=` when several accounts exist.
+
+### Credential precedence
+
+1. Explicit `--auth_data` or `Client(auth_data=...)`
+2. Explicit `--auth-file` or `Client(auth_file=...)`
+3. `GP_AUTH_DATA`
+4. `--account` or `Client(account=...)`
+5. The only stored account
+6. Interactive CLI account prompt
+7. Otherwise, fail with account-selection guidance
+
+Existing `GP_AUTH_DATA` and `--auth_data` workflows remain supported.
+
+### Advanced - ReVanced. No root required
 
 1. Install Google Photos ReVanced on your device.
     - Install GmsCore [https://github.com/ReVanced/GmsCore/releases](https://github.com/ReVanced/GmsCore/releases)
@@ -145,7 +243,7 @@ You only need to do this once.
 7. Copy text from `androidId=` to the end of the line from any log.
 8. That's it! 🎉
 
-### Option 2 - Official apk. Root required
+### Advanced - Official apk. Root required
 
 <details>
   <summary><strong>Click to expand</strong></summary>
