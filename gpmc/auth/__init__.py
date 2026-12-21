@@ -10,9 +10,11 @@ from .google import (
     normalize_oauth_token,
     oauth_token_to_auth_data,
 )
+from .resolver import AuthResolutionError, resolve_auth_data
 from .storage import CredentialStore, CredentialStoreError, StoredAccount
 
 __all__ = [
+    "AuthResolutionError",
     "CredentialStore",
     "CredentialStoreError",
     "StoredAccount",
@@ -25,4 +27,5 @@ __all__ = [
     "normalize_oauth_token",
     "oauth_token_to_auth_data",
     "parse_credential",
+    "resolve_auth_data",
 ]
