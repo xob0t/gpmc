@@ -1,0 +1,114 @@
+import io
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from gpmc.auth import CredentialStore
+from gpmc.auth.cli import main
+from gpmc.cli import main as root_main
+
+
+def auth_data(email="person@example.com"):
+    from urllib.parse import urlencode
+
+    return urlencode(
+        {
+            "androidId": "0123456789abcdef",
+            "client_sig": "client",
+            "callerSig": "caller",
+            "device_country": "us",
+            "Email": email,
+            "google_play_services_version": "240913000",
+            "lang": "en_US",
+            "oauth2_foreground": "1",
+            "sdk_version": "33",
+            "service": "oauth2:photos.native",
+            "Token": "master-token",
+        }
+    )
+
+
+class AuthCliTest(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.store = CredentialStore(home=Path(self.temporary.name))
+        self.store_patch = patch("gpmc.auth.cli.CredentialStore", return_value=self.store)
+        self.store_patch.start()
+
+    def tearDown(self):
+        self.store_patch.stop()
+        self.temporary.cleanup()
+
+    def test_root_cli_dispatches_auth_command(self):
+        with patch("gpmc.auth.cli.main", return_value=17) as auth_main:
+            self.assertEqual(root_main(["auth", "list"]), 17)
+        auth_main.assert_called_once_with(["list"])
+
+    def test_data_accepts_direct_value_without_printing_it(self):
+        value = auth_data()
+        output = io.StringIO()
+        with patch.object(sys, "stdout", output):
+            self.assertEqual(main(["data", value]), 0)
+        self.assertIn("person@example.com", output.getvalue())
+        self.assertNotIn("master-token", output.getvalue())
+        self.assertEqual(self.store.get("person@example.com").credential.auth_data, value)
+
+    def test_data_accepts_file(self):
+        path = Path(self.temporary.name) / "auth.txt"
+        path.write_text(auth_data("file@example.com"), encoding="utf-8")
+        self.assertEqual(main(["data", "--file", str(path)]), 0)
+        self.assertEqual(self.store.get("file@example.com").email, "file@example.com")
+
+    def test_data_accepts_explicit_stdin(self):
+        with patch.object(sys, "stdin", io.StringIO(auth_data("stdin@example.com"))):
+            self.assertEqual(main(["data", "-"]), 0)
+        self.assertEqual(self.store.get("stdin@example.com").email, "stdin@example.com")
+
+    def test_data_accepts_implicit_piped_stdin(self):
+        stdin = io.StringIO(auth_data("piped@example.com"))
+        stdin.isatty = lambda: False
+        with patch.object(sys, "stdin", stdin):
+            self.assertEqual(main(["data"]), 0)
+        self.assertEqual(self.store.get("piped@example.com").email, "piped@example.com")
+
+    def test_token_accepts_file_and_stores_generated_auth_data(self):
+        path = Path(self.temporary.name) / "oauth.txt"
+        path.write_text("cookie-value", encoding="utf-8")
+        generated = auth_data("token@example.com")
+        with patch("gpmc.auth.cli.oauth_token_to_auth_data", return_value=generated) as exchange:
+            self.assertEqual(main(["token", "--file", str(path)]), 0)
+        exchange.assert_called_once_with("cookie-value", proxy="")
+        self.assertEqual(self.store.get("token@example.com").email, "token@example.com")
+
+    def test_token_and_data_reject_direct_plus_file(self):
+        path = Path(self.temporary.name) / "secret.txt"
+        path.write_text("value", encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            main(["token", "direct", "--file", str(path)])
+        with self.assertRaises(SystemExit):
+            main(["data", "direct", "--file", str(path)])
+
+    def test_list_and_remove_do_not_print_credentials(self):
+        self.store.save(auth_data("one@example.com"))
+        output = io.StringIO()
+        with patch.object(sys, "stdout", output):
+            self.assertEqual(main(["list"]), 0)
+            self.assertEqual(main(["remove", "one@example.com"]), 0)
+        self.assertIn("one@example.com", output.getvalue())
+        self.assertNotIn("master-token", output.getvalue())
+        self.assertEqual(self.store.list_accounts(), [])
+
+    def test_manual_instructions_cover_multiple_input_methods(self):
+        output = io.StringIO()
+        with patch.object(sys, "stdout", output):
+            self.assertEqual(main(["manual"]), 0)
+        text = output.getvalue()
+        self.assertIn("https://accounts.google.com/EmbeddedSetup", text)
+        self.assertIn("--file oauth-token.txt", text)
+        self.assertIn("< oauth-token.txt", text)
+
+
+if __name__ == "__main__":
+    unittest.main()

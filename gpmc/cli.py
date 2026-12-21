@@ -8,7 +8,13 @@ from .api import DEFAULT_TIMEOUT
 from .client import Client
 
 
-def main():
+def main(argv=None):
+    arguments = list(argv) if argv is not None else sys.argv[1:]
+    if arguments and arguments[0] == "auth":
+        from .auth.cli import main as auth_main
+
+        return auth_main(arguments[1:])
+
     parser = argparse.ArgumentParser(description="Google Photos mobile client.", formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("path", type=str, help="Path to the file or directory to upload.")
     parser.add_argument("--auth_data", type=str, help="Google auth data for authentication. If not provided, `GP_AUTH_DATA` env variable will be used.")
@@ -46,7 +52,7 @@ def main():
     filter_group.add_argument("--ignore-case", action="store_true", help="Perform case-insensitive matching.")
     filter_group.add_argument("--match-path", action="store_true", help="Check for matches in the path, not just the filename.")
 
-    args = parser.parse_args()
+    args = parser.parse_args(arguments)
 
     progress_lock = threading.Lock()
 
