@@ -4,13 +4,20 @@ import sys
 import threading
 from pprint import pp
 
+from rich.console import Console
+
 from .api import DEFAULT_TIMEOUT
 from .client import Client
 
 
+def _escape_search_field(value: str) -> str:
+    """Escape field separators in search output while preserving ordinary filenames."""
+    return value.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Google Photos mobile client.", formatter_class=argparse.RawTextHelpFormatter)
-    parser.add_argument("path", type=str, help="Path to the file or directory to upload.")
+    parser.add_argument("path", type=str, nargs="?", help="Path to the file or directory to upload.")
     parser.add_argument("--auth_data", type=str, help="Google auth data for authentication. If not provided, `GP_AUTH_DATA` env variable will be used.")
     album_group = parser.add_mutually_exclusive_group()
     album_group.add_argument(
@@ -27,7 +34,7 @@ def main():
     )
     album_group.add_argument("--album-id", type=str, help="Add uploaded media to an existing album by its id (album media key). Cannot be combined with --album.")
     parser.add_argument("--proxy", type=str, help="Proxy to use. Format: `protocol://username:password@host:port`")
-    parser.add_argument("--progress", action="store_true", help="Display upload progress.")
+    parser.add_argument("--progress", action="store_true", help="Display upload and cache sync progress.")
     parser.add_argument("--json-progress", action="store_true", help="Emit versioned NDJSON progress events to stderr.")
     parser.add_argument("--recursive", action="store_true", help="Scan the directory recursively.")
     parser.add_argument("--threads", type=int, default=1, help="Number of threads to run uploads with. Defaults to 1.")
@@ -37,6 +44,9 @@ def main():
     parser.add_argument("--saver", action="store_true", help="Upload files in storage saver quality.")
     parser.add_argument("--timeout", type=int, default=30, help=f"Requests timeout, seconds. Defaults to {DEFAULT_TIMEOUT}.")
     parser.add_argument("--skip-existing-filenames", action="store_true", help="Synchronize cache and skip uploading files with duplicate filenames.")
+    parser.add_argument("--sync-cache", action="store_true", help="Fetch all remote media filenames into the local sqlite cache and exit (or continue with --search).")
+    parser.add_argument("--search", type=str, help="Search cached remote filenames (case-insensitive substring) and print file_name and media_key.")
+    parser.add_argument("--search-limit", type=int, default=50, help="Maximum number of search results. Defaults to 50.")
     parser.add_argument("--log-level", type=str, default="INFO", choices=["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"], help="Set the logging level (default: INFO)")
 
     filter_group = parser.add_argument_group("File Filter Options")
@@ -57,12 +67,27 @@ def main():
     if (args.exclude or args.regex or args.ignore_case or args.match_path) and not args.filter:
         parser.error("--filter is required when using any of --exclude, --regex, --ignore-case, or --match-path")
 
+    if args.search is not None and not args.search:
+        parser.error("--search query cannot be empty")
+    if not args.path and not args.sync_cache and args.search is None:
+        parser.error("path is required unless --sync-cache or --search is used")
+    if args.path and (args.sync_cache or args.search is not None):
+        parser.error("path cannot be combined with --sync-cache or --search")
+
     client = Client(
         auth_data=args.auth_data,
         timeout=args.timeout,
         log_level=args.log_level,
         proxy=args.proxy,
     )
+    if args.sync_cache:
+        client.update_cache(show_progress=True, console=Console(stderr=True))
+        if args.search is None:
+            return
+    if args.search is not None:
+        for file_name, media_key in client.search_cache(args.search, limit=args.search_limit):
+            print(f"{_escape_search_field(file_name)}\t{media_key}")
+        return
     output = client.upload(
         target=args.path,
         album_name=args.album,
