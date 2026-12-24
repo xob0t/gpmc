@@ -1,6 +1,6 @@
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from gpmc import cli
 
@@ -29,6 +29,27 @@ class TestSyncCacheCLI(unittest.TestCase):
         mock_client.update_cache.assert_called_once_with(show_progress=True)
         mock_client.search_cache.assert_called_once_with("IMG_", limit=50)
         mock_print.assert_called_once_with("IMG_1.jpg\tkey_1")
+
+    def test_search_output_escapes_special_filename_characters(self):
+        """Tabs, newlines, carriage returns, and backslashes in filenames are escaped."""
+        with (
+            patch.object(cli, "Client") as mock_client_class,
+            patch.object(sys, "argv", ["gpmc", "--search", "IMG_"]),
+            patch("builtins.print") as mock_print,
+        ):
+            mock_client_class.return_value.search_cache.return_value = [
+                ("IMG_\\tab\tline\nbreak\r.jpg", "key_1"),
+                ("IMG_plain.jpg", "key_2"),
+            ]
+            cli.main()
+
+        self.assertEqual(
+            mock_print.call_args_list,
+            [
+                call("IMG_\\\\tab\\tline\\nbreak\\r.jpg\tkey_1"),
+                call("IMG_plain.jpg\tkey_2"),
+            ],
+        )
 
     def test_empty_search_query_rejected_before_upload(self):
         """An explicitly empty --search query must not fall through to upload."""

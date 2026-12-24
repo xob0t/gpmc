@@ -68,6 +68,8 @@ gpmc --search "IMG_" --auth_data "androidId=216e583113f43c75&app=com.google.andr
 
 Each search result prints as `file_name<TAB>media_key`. Use `--search-limit` to change the maximum number of results (default: 50).
 
+Filenames in search output are escaped reversibly so each result stays on one line and fields remain tab-separated: `\` becomes `\\`, tab becomes `\t`, newline becomes `\n`, and carriage return becomes `\r`. Ordinary filenames are printed unchanged.
+
 For programmatic consumers, `--json-progress` writes one versioned JSON object per line (NDJSON) to stderr while keeping the final result on stdout:
 
 ```bash

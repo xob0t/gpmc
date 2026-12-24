@@ -8,6 +8,11 @@ from .api import DEFAULT_TIMEOUT
 from .client import Client
 
 
+def _escape_search_field(value: str) -> str:
+    """Escape field separators in search output while preserving ordinary filenames."""
+    return value.replace("\\", "\\\\").replace("\t", "\\t").replace("\n", "\\n").replace("\r", "\\r")
+
+
 def main():
     parser = argparse.ArgumentParser(description="Google Photos mobile client.", formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("path", type=str, nargs="?", help="Path to the file or directory to upload.")
@@ -79,7 +84,7 @@ def main():
             return
     if args.search is not None:
         for file_name, media_key in client.search_cache(args.search, limit=args.search_limit):
-            print(f"{file_name}\t{media_key}")
+            print(f"{_escape_search_field(file_name)}\t{media_key}")
         return
     output = client.upload(
         target=args.path,
