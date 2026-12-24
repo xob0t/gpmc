@@ -30,6 +30,28 @@ class TestSyncCacheCLI(unittest.TestCase):
         mock_client.search_cache.assert_called_once_with("IMG_", limit=50)
         mock_print.assert_called_once_with("IMG_1.jpg\tkey_1")
 
+    def test_empty_search_query_rejected_before_upload(self):
+        """An explicitly empty --search query must not fall through to upload."""
+        with (
+            patch.object(cli, "Client") as mock_client_class,
+            patch.object(sys, "argv", ["gpmc", "media", "--search", ""]),
+            self.assertRaises(SystemExit),
+        ):
+            cli.main()
+
+        mock_client_class.assert_not_called()
+
+    def test_empty_search_query_with_sync_cache_rejected(self):
+        """Even with --sync-cache, an explicit empty --search query is rejected."""
+        with (
+            patch.object(cli, "Client") as mock_client_class,
+            patch.object(sys, "argv", ["gpmc", "--sync-cache", "--search", ""]),
+            self.assertRaises(SystemExit),
+        ):
+            cli.main()
+
+        mock_client_class.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

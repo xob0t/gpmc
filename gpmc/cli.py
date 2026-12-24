@@ -60,9 +60,11 @@ def main():
     if (args.exclude or args.regex or args.ignore_case or args.match_path) and not args.filter:
         parser.error("--filter is required when using any of --exclude, --regex, --ignore-case, or --match-path")
 
-    if not args.path and not args.sync_cache and not args.search:
+    if args.search is not None and not args.search:
+        parser.error("--search query cannot be empty")
+    if not args.path and not args.sync_cache and args.search is None:
         parser.error("path is required unless --sync-cache or --search is used")
-    if args.path and (args.sync_cache or args.search):
+    if args.path and (args.sync_cache or args.search is not None):
         parser.error("path cannot be combined with --sync-cache or --search")
 
     client = Client(
@@ -73,9 +75,9 @@ def main():
     )
     if args.sync_cache:
         client.update_cache(show_progress=True)
-        if not args.search:
+        if args.search is None:
             return
-    if args.search:
+    if args.search is not None:
         for file_name, media_key in client.search_cache(args.search, limit=args.search_limit):
             print(f"{file_name}\t{media_key}")
         return
