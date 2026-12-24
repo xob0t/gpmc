@@ -13,6 +13,7 @@ class Storage:
 
     def __init__(self, db_path: str | Path) -> None:
         self.conn = sqlite3.connect(db_path)
+        self.conn.create_function("unicode_casefold", 1, self._unicode_casefold)
         self._migrate()
         self._create_tables()
 
@@ -160,6 +161,11 @@ class Storage:
         """)
         self.conn.commit()
 
+    @staticmethod
+    def _unicode_casefold(value: str | None) -> str | None:
+        """Apply Unicode-aware case folding for SQLite queries."""
+        return value.casefold() if isinstance(value, str) else value
+
     def update(self, items: Iterable[MediaItem]) -> None:
         """Insert or update multiple MediaItems in the database."""
         if not items:
@@ -270,7 +276,7 @@ class Storage:
         """Search remote_media by file_name substring, case-insensitive."""
         escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         cursor = self.conn.execute(
-            "SELECT file_name, media_key FROM remote_media WHERE file_name LIKE ? ESCAPE '\\' ORDER BY file_name LIMIT ?",
+            "SELECT file_name, media_key FROM remote_media WHERE unicode_casefold(file_name) LIKE unicode_casefold(?) ESCAPE '\\' ORDER BY file_name LIMIT ?",
             (f"%{escaped}%", limit),
         )
         return [(row[0], row[1]) for row in cursor.fetchall()]
