@@ -1,0 +1,35 @@
+import sys
+import unittest
+from unittest.mock import patch
+
+from gpmc import cli
+
+
+class TestSyncCacheCLI(unittest.TestCase):
+    def test_sync_cache_shows_live_progress(self):
+        """--sync-cache should display live cache sync progress even without --progress."""
+        with patch.object(cli, "Client") as mock_client_class, patch.object(sys, "argv", ["gpmc", "--sync-cache"]):
+            cli.main()
+
+        mock_client = mock_client_class.return_value
+        mock_client.update_cache.assert_called_once_with(show_progress=True)
+        mock_client.upload.assert_not_called()
+
+    def test_sync_cache_with_search_keeps_progress(self):
+        """--sync-cache --search should sync with live progress and then print matches."""
+        with (
+            patch.object(cli, "Client") as mock_client_class,
+            patch.object(sys, "argv", ["gpmc", "--sync-cache", "--search", "IMG_"]),
+            patch("builtins.print") as mock_print,
+        ):
+            mock_client_class.return_value.search_cache.return_value = [("IMG_1.jpg", "key_1")]
+            cli.main()
+
+        mock_client = mock_client_class.return_value
+        mock_client.update_cache.assert_called_once_with(show_progress=True)
+        mock_client.search_cache.assert_called_once_with("IMG_", limit=50)
+        mock_print.assert_called_once_with("IMG_1.jpg\tkey_1")
+
+
+if __name__ == "__main__":
+    unittest.main()

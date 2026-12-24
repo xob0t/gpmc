@@ -27,7 +27,7 @@ def main():
     )
     album_group.add_argument("--album-id", type=str, help="Add uploaded media to an existing album by its id (album media key). Cannot be combined with --album.")
     parser.add_argument("--proxy", type=str, help="Proxy to use. Format: `protocol://username:password@host:port`")
-    parser.add_argument("--progress", action="store_true", help="Display upload progress.")
+    parser.add_argument("--progress", action="store_true", help="Display upload and cache sync progress.")
     parser.add_argument("--json-progress", action="store_true", help="Emit versioned NDJSON progress events to stderr.")
     parser.add_argument("--recursive", action="store_true", help="Scan the directory recursively.")
     parser.add_argument("--threads", type=int, default=1, help="Number of threads to run uploads with. Defaults to 1.")
@@ -72,7 +72,7 @@ def main():
         proxy=args.proxy,
     )
     if args.sync_cache:
-        client.update_cache(show_progress=args.progress)
+        client.update_cache(show_progress=True)
         if not args.search:
             return
     if args.search:
