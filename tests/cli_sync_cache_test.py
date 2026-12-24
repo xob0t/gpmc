@@ -12,7 +12,10 @@ class TestSyncCacheCLI(unittest.TestCase):
             cli.main()
 
         mock_client = mock_client_class.return_value
-        mock_client.update_cache.assert_called_once_with(show_progress=True)
+        mock_client.update_cache.assert_called_once()
+        kwargs = mock_client.update_cache.call_args.kwargs
+        self.assertTrue(kwargs["show_progress"])
+        self.assertTrue(kwargs["console"].stderr)
         mock_client.upload.assert_not_called()
 
     def test_sync_cache_with_search_keeps_progress(self):
@@ -26,7 +29,10 @@ class TestSyncCacheCLI(unittest.TestCase):
             cli.main()
 
         mock_client = mock_client_class.return_value
-        mock_client.update_cache.assert_called_once_with(show_progress=True)
+        mock_client.update_cache.assert_called_once()
+        kwargs = mock_client.update_cache.call_args.kwargs
+        self.assertTrue(kwargs["show_progress"])
+        self.assertTrue(kwargs["console"].stderr)
         mock_client.search_cache.assert_called_once_with("IMG_", limit=50)
         mock_print.assert_called_once_with("IMG_1.jpg\tkey_1")
 

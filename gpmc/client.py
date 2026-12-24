@@ -11,7 +11,7 @@ from pathlib import Path
 from threading import Lock
 from typing import IO, Any, Literal, TypedDict
 
-from rich.console import Group
+from rich.console import Console, Group
 from rich.live import Live
 from rich.progress import (
     DownloadColumn,
@@ -916,7 +916,7 @@ class Client:
         with Storage(self.db_path) as storage:
             return storage.search_filenames(query, limit=limit)
 
-    def update_cache(self, show_progress: bool = True, max_sync_cycles: int = 10):
+    def update_cache(self, show_progress: bool = True, max_sync_cycles: int = 10, console: Console | None = None):
         """
         Incrementally update local library cache.
 
@@ -928,6 +928,7 @@ class Client:
             show_progress: Whether to display progress in console.
             max_sync_cycles: Maximum sync cycles for delta sync (prevents infinite loops).
                             Based on Google Photos app's sync cycle detection logic.
+            console: Optional Rich Console for progress output. Defaults to the standard console.
         """
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         progress = Progress(
@@ -936,6 +937,7 @@ class Client:
             "Updates: [green]{task.fields[updated]:>8}[/green]",
             "Deletions: [red]{task.fields[deleted]:>8}[/red]",
             "Pages: [cyan]{task.fields[pages]:>6}[/cyan]",
+            console=console,
         )
         task_id = progress.add_task(
             "[bold magenta]Updating local cache[/bold magenta]:",
@@ -943,7 +945,7 @@ class Client:
             deleted=0,
             pages=0,
         )
-        context = (show_progress and Live(progress)) or nullcontext()
+        context = (show_progress and Live(progress, console=console)) or nullcontext()
 
         with context:
             # Get saved state tokens

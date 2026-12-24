@@ -4,6 +4,8 @@ import sys
 import threading
 from pprint import pp
 
+from rich.console import Console
+
 from .api import DEFAULT_TIMEOUT
 from .client import Client
 
@@ -79,7 +81,7 @@ def main():
         proxy=args.proxy,
     )
     if args.sync_cache:
-        client.update_cache(show_progress=True)
+        client.update_cache(show_progress=True, console=Console(stderr=True))
         if args.search is None:
             return
     if args.search is not None:
